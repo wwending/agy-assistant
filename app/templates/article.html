@@ -1,0 +1,145 @@
+{% extends "base.html" %}
+{% block title %}{{ article.title }} · 微信文章知识库{% endblock %}
+
+{% block content %}
+<div style="margin-bottom: 16px; display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:10px;">
+  <a href="/" style="font-size:14px;">← 返回文章列表</a>
+  <div style="display:flex; gap:10px; align-items:center;">
+    <a class="btn btn-secondary btn-sm" href="{{ article.original_url }}" target="_blank" rel="noopener noreferrer">查看原始链接 ↗</a>
+  </div>
+</div>
+
+{% if notice_text %}
+<div class="alert alert-info">{{ notice_text }}</div>
+{% endif %}
+
+<div class="article-layout">
+  <article class="article-paper">
+    <header class="article-header">
+      <div class="card-meta-top">
+        <a class="account-badge" href="/?account={{ article.official_account | urlencode }}">
+          {{ article.official_account }}
+        </a>
+        {% if article.capture_count > 1 %}
+        <span class="resonance-badge">🔁 ×{{ article.capture_count }} 高共鸣</span>
+        {% endif %}
+        <span class="status-badge {% if article.status == 'enriched' %}status-enriched{% elif article.enrichment_error or article.status == 'failed' %}status-failed{% else %}status-{{ article.status }}{% endif %}">
+          {% if article.status == 'enriched' %}已整理{% elif article.enrichment_error or article.status == 'failed' %}整理失败{% else %}待整理{% endif %}
+        </span>
+      </div>
+
+      <h1 class="article-h1">{{ article.title }}</h1>
+
+      <div class="article-meta-row">
+        {% if article.publish_time %}<span>发布于 {{ article.publish_time | short_time }}</span>{% endif %}
+        <span>首次收录 {{ article.first_captured_at | short_time }}</span>
+        {% if article.capture_count > 1 %}
+        <span>最近共鸣 {{ article.last_captured_at | short_time }}</span>
+        {% endif %}
+        <span>本地图片 {{ article.image_count }} 张</span>
+      </div>
+    </header>
+
+    <div class="prose">
+      {{ article_html | safe }}
+    </div>
+  </article>
+
+  <aside class="detail-aside">
+    <section class="panel" aria-label="AI 整理">
+      <div class="panel-header">
+        <h2 class="panel-title">✨ 自动整理</h2>
+        <form method="post" action="/articles/{{ article.id }}/reenrich">
+          <button type="submit" class="btn btn-secondary btn-sm">重新整理</button>
+        </form>
+      </div>
+
+      {% if article.summary %}
+      <p style="margin:0; font-size:14px; color:var(--text-secondary);">{{ article.summary }}</p>
+      {% if article.enrichment_error %}
+      <p style="margin:8px 0 0; font-size:13px; color:var(--danger);">
+        上次重新整理失败：{{ article.enrichment_error }}
+      </p>
+      {% endif %}
+      {% elif article.enrichment_error or article.status == 'failed' %}
+      <p style="margin:0; font-size:13.5px; color:var(--danger);">
+        上次整理失败：{{ article.enrichment_error or "未知错误" }}
+      </p>
+      {% else %}
+      <p style="margin:0; font-size:13.5px; color:var(--text-muted);">
+        等待 Codex 整理中，原文与图片已永久存档。
+      </p>
+      {% endif %}
+
+      {% if article.key_takeaways %}
+      <div class="panel-subtitle">核心要点</div>
+      <ul class="panel-list">
+        {% for point in article.key_takeaways %}
+        <li>{{ point }}</li>
+        {% endfor %}
+      </ul>
+      {% endif %}
+
+      {% if article.reuse_contexts %}
+      <div class="panel-subtitle">复用场景</div>
+      <ul class="panel-list">
+        {% for ctx in article.reuse_contexts %}
+        <li>{{ ctx }}</li>
+        {% endfor %}
+      </ul>
+      {% endif %}
+
+      {% if article.tags %}
+      <div class="panel-subtitle">标签</div>
+      <div class="card-tags">
+        {% for t in article.tags %}
+        <a class="tag-pill" href="/?tag={{ t | urlencode }}">#{{ t }}</a>
+        {% endfor %}
+      </div>
+      {% endif %}
+    </section>
+
+    <section class="panel" id="annotations" aria-label="批注">
+      <div class="panel-header">
+        <h2 class="panel-title">📝 批注 ({{ article.annotations | length }})</h2>
+      </div>
+
+      {% if article.annotations %}
+      <div class="annotation-list">
+        {% for ann in article.annotations %}
+        <div class="annotation-item">
+          <div>{{ ann.content }}</div>
+          <div class="annotation-meta">{{ ann.source }} · {{ ann.created_at | short_time }}</div>
+        </div>
+        {% endfor %}
+      </div>
+      {% else %}
+      <p style="margin:0 0 12px; font-size:13.5px; color:var(--text-muted);">还没有批注，记录一下这篇对你的启发或复用想法。</p>
+      {% endif %}
+
+      <form method="post" action="/articles/{{ article.id }}/annotations">
+        <textarea
+          class="textarea"
+          name="content"
+          placeholder="写下你的批注或复用灵感..."
+          required
+        ></textarea>
+        <button type="submit" class="btn btn-primary btn-sm" style="width:100%;">添加批注</button>
+      </form>
+    </section>
+
+    <section class="panel">
+      <div class="danger-zone">
+        <span style="font-size:13px; color:var(--text-muted);">管理这篇文章</span>
+        <form
+          method="post"
+          action="/articles/{{ article.id }}/delete"
+          onsubmit="return confirm('确定要从知识库中删除《{{ article.title | e }}》吗？此操作不可撤销。');"
+        >
+          <button type="submit" class="btn btn-danger btn-sm">删除文章</button>
+        </form>
+      </div>
+    </section>
+  </aside>
+</div>
+{% endblock %}

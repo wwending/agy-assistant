@@ -1,0 +1,32 @@
+{% extends "base.html" %}
+{% block title %}公众号目录 · 微信文章知识库{% endblock %}
+
+{% block content %}
+<div style="margin-bottom: 20px; display:flex; align-items:baseline; justify-content:space-between; flex-wrap:wrap; gap:8px;">
+  <div>
+    <h1 style="margin:0 0 4px; font-family:var(--font-serif); font-size:24px;">公众号目录</h1>
+    <p style="margin:0; font-size:14px; color:var(--text-secondary);">共收录 {{ accounts | length }} 个公众号，按文章与共鸣热度归档。</p>
+  </div>
+  <a href="/" style="font-size:14px;">← 返回全部文章</a>
+</div>
+
+{% if accounts %}
+<section class="accounts-grid">
+  {% for acc in accounts %}
+  <a class="account-card" href="/?account={{ acc.name | urlencode }}">
+    <div class="account-card-name">{{ acc.name }}</div>
+    <div class="account-card-stats">
+      <span>{{ acc.article_count }} 篇文章</span>
+      <span>共收录 {{ acc.total_captures }} 次</span>
+    </div>
+    <div class="account-card-time">最近收录：{{ acc.latest_captured_at | short_time }}</div>
+  </a>
+  {% endfor %}
+</section>
+{% else %}
+<div class="empty-state">
+  <p style="font-size:16px;font-weight:600;margin:0 0 6px;">暂无已收录的公众号</p>
+  <p style="margin:0;">收录第一篇微信公众号文章后，公众号会自动出现在这里。</p>
+</div>
+{% endif %}
+{% endblock %}

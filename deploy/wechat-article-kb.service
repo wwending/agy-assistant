@@ -1,0 +1,19 @@
+[Unit]
+Description=WeChat Article Knowledge Base Service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/wechat-article-kb
+EnvironmentFile=/opt/wechat-article-kb/.env
+Environment="PATH=/opt/wechat-article-kb/.venv/bin:/root/.local/bin:/usr/local/bin:/usr/bin:/bin"
+ExecStart=/opt/wechat-article-kb/.venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8765
+Restart=always
+RestartSec=5
+MemoryHigh=1024M
+MemoryMax=1536M
+
+[Install]
+WantedBy=multi-user.target

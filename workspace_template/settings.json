@@ -1,0 +1,36 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/settings.json",
+  "agentMode": "accept-edits",
+  "toolPermission": "proceed-in-sandbox",
+  "artifactReviewPolicy": "always-proceed",
+  "enableTerminalSandbox": true,
+  "allowNonWorkspaceAccess": false,
+  "permissions": {
+    "allow": [
+      "mcp(wechat-kb/*)",
+      "mcp(agy-scheduler/*)",
+      "command(python3)",
+      "command(ls)",
+      "command(cat)",
+      "command(git status)",
+      "command(git diff)",
+      "command(rg)",
+      "command(find)"
+    ],
+    "ask": [],
+    "deny": [
+      "command(sudo)",
+      "command(su)",
+      "command(ssh)",
+      "command(rm -rf)",
+      "command(curl)",
+      "command(wget)",
+      "command(nc)",
+      "write_file(.agents/)",
+      "write_file(settings.json)",
+      "read_file(/etc/shadow)",
+      "read_file(/root/)",
+      "read_file(/opt/wechat-article-kb/.env)"
+    ]
+  }
+}

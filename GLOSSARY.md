@@ -1,0 +1,63 @@
+# AGY Personal Assistant & WeChat Article Knowledge Base
+
+A self-hosted personal AI assistant and private WeChat Official Account article archive that combines isolated Antigravity (`agy`) CLI reasoning, persistent Memory, Proactive Jobs, and permanent offline article preservation behind a unified Telegram interface.
+
+## Language
+
+**Article**:
+A single WeChat Official Account publication captured into the archive, comprising its preserved text, localized media, and source metadata.
+_Avoid_: Post, link, bookmark, clipping
+
+**Official Account**:
+A WeChat publishing identity that authors Articles, serving as a first-class grouping dimension for browsing and management.
+_Avoid_: Feed, channel, subscription, blogger
+
+**Capture**:
+A user-initiated submission of an Article to the system for permanent preservation and organization.
+_Avoid_: Forward, pull, sync, scrape
+
+**Re-capture**:
+A subsequent Capture of an already-archived Article, recorded by incrementing its capture count and timestamp rather than creating a duplicate copy, signaling stronger personal resonance.
+_Avoid_: Duplicate, repost, repeat
+
+**Enrichment**:
+The automated extraction of a structured summary, key takeaways, reuse contexts, and tags for a captured Article.
+_Avoid_: Analysis, digestion, tagging
+
+**Annotation**:
+A personal note written by the user and bound to a specific Article to record thoughts or reuse intent.
+_Avoid_: Comment, memo, remark
+
+**Knowledge Base**:
+The private, searchable collection of preserved Articles, Annotations, and classifications that supports both direct reading and on-demand agent retrieval.
+_Avoid_: Favorites, collection, inbox
+
+## Personal Assistant
+
+**Assistant**:
+The always-on personal AI companion backed by a dedicated server workspace, combining conversational reasoning, Memory, Knowledge Base access, and Proactive Jobs.
+_Avoid_: Chatbot, wrapper, plugin
+
+**Session**:
+A continuous short-term conversational thread between the user and the Assistant, which can be compacted or reset without losing long-term Memory.
+_Avoid_: Context, window, chat log
+
+**Memory**:
+Curated evergreen facts, preferences, and active projects persisted across Sessions so the Assistant retains long-term personal continuity.
+_Avoid_: History, cache, prompt
+
+**Daily Log**:
+An append-only, date-partitioned journal of events, thoughts, and completed work for a single day, consulted on demand and periodically distilled into Memory.
+_Avoid_: Transcript, dump, diary
+
+**Proactive Job**:
+A persisted one-shot reminder or recurring schedule that wakes the Assistant without user prompting and delivers actionable output to the user.
+_Avoid_: Cron, alarm, notification
+
+**Workspace Template**:
+The version-controlled, sanitized blueprint of system rules, hooks, skills, and placeholder Memory shipped in the repository for any self-hoster to bootstrap a new Assistant workspace.
+_Avoid_: Defaults, boilerplate, seed dump
+
+**Private Overlay**:
+The gitignored local layer of personal persona rules, Memory, and custom skills applied on top of the Workspace Template during private deployment without ever entering version control.
+_Avoid_: Secret config, fork, patch

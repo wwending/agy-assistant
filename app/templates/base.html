@@ -1,0 +1,109 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>{% block title %}微信文章知识库{% endblock %}</title>
+  <link rel="stylesheet" href="/static/style.css" />
+  <script>
+    (function () {
+      var saved = localStorage.getItem("kb_theme");
+      if (saved === "dark" || saved === "light") {
+        document.documentElement.setAttribute("data-theme", saved);
+      }
+    })();
+  </script>
+</head>
+<body>
+  <header class="mobile-topbar">
+    <button type="button" class="icon-btn" onclick="toggleSidebar()" aria-label="展开导航">☰ 目录</button>
+    <a class="brand-link" href="/">
+      <span class="brand-mark">文</span>
+      <span>文章知识库</span>
+    </a>
+    <button type="button" class="icon-btn" onclick="toggleTheme()" aria-label="切换明暗主题">◐</button>
+  </header>
+
+  <div class="app-shell">
+    <aside class="sidebar" id="sidebar">
+      <div class="brand">
+        <a class="brand-link" href="/">
+          <span class="brand-mark">文</span>
+          <span>文章知识库</span>
+        </a>
+        <button type="button" class="icon-btn" onclick="toggleTheme()" title="切换明暗模式">◐</button>
+      </div>
+
+      <nav class="nav-section" aria-label="视图筛选">
+        <div class="nav-heading">知识库</div>
+        <a class="nav-item {% if active_nav == 'all' %}active{% endif %}" href="/">
+          <span class="nav-label">全部文章</span>
+          <span class="nav-count">{{ total_articles }}</span>
+        </a>
+        <a class="nav-item {% if active_nav == 'resonance' %}active{% endif %}" href="/?resonance=1&sort=resonance">
+          <span class="nav-label">🔁 高共鸣 (×2+)</span>
+        </a>
+        <a class="nav-item {% if active_nav == 'unenriched' %}active{% endif %}" href="/?status=unenriched">
+          <span class="nav-label">待整理</span>
+          <span class="nav-count">{{ unenriched_count }}</span>
+        </a>
+        <a class="nav-item {% if active_nav == 'accounts' %}active{% endif %}" href="/accounts">
+          <span class="nav-label">公众号目录</span>
+          <span class="nav-count">{{ sidebar_accounts|length }}</span>
+        </a>
+      </nav>
+
+      {% if sidebar_accounts %}
+      <nav class="nav-section" aria-label="公众号">
+        <div class="nav-heading">
+          <span>公众号</span>
+          <a href="/accounts" style="font-size:11px;font-weight:500;">全部</a>
+        </div>
+        {% for acc in sidebar_accounts[:12] %}
+        <a class="nav-item {% if active_account == acc.name %}active{% endif %}" href="/?account={{ acc.name | urlencode }}">
+          <span class="nav-label">{{ acc.name }}</span>
+          <span class="nav-count">{{ acc.article_count }}</span>
+        </a>
+        {% endfor %}
+      </nav>
+      {% endif %}
+
+      {% if sidebar_tags %}
+      <div class="nav-section">
+        <div class="nav-heading">标签</div>
+        <div class="tag-cloud">
+          {% for t in sidebar_tags[:30] %}
+          <a class="tag-pill {% if active_tag == t %}active{% endif %}" href="/?tag={{ t | urlencode }}">#{{ t }}</a>
+          {% endfor %}
+        </div>
+      </div>
+      {% endif %}
+
+      <div class="sidebar-footer">
+        <form method="post" action="/logout" style="width:100%;">
+          <button type="submit" class="logout-btn">退出登录</button>
+        </form>
+      </div>
+    </aside>
+
+    <main class="main-content">
+      {% block content %}{% endblock %}
+    </main>
+  </div>
+
+  <script>
+    function toggleTheme() {
+      var root = document.documentElement;
+      var current = root.getAttribute("data-theme");
+      var prefersDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+      var next = current ? (current === "dark" ? "light" : "dark") : (prefersDark ? "light" : "dark");
+      root.setAttribute("data-theme", next);
+      localStorage.setItem("kb_theme", next);
+    }
+    function toggleSidebar() {
+      var el = document.getElementById("sidebar");
+      if (el) el.classList.toggle("open");
+    }
+  </script>
+</body>
+</html>

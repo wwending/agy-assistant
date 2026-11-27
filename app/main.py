@@ -1,0 +1,134 @@
+from __future__ import annotations
+
+import logging
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import AsyncIterator
+
+import uvicorn
+from fastapi import FastAPI
+from fastapi.staticfiles import StaticFiles
+
+from app.agy_runner import AgyRunner
+from app.config import Settings, get_settings
+from app.enricher import AgyEnricher
+from app.mcp_server import create_mcp_router
+from app.scheduler import ProactiveScheduler
+from app.scheduler_mcp import create_scheduler_mcp_router
+from app.scraper import ArticleScraper
+from app.service import ArticleService
+from app.storage import ArticleStorage
+from app.telegram_bot import TelegramBot
+from app.web import create_web_router
+
+logger = logging.getLogger(__name__)
+
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+
+def create_app(
+    settings: Settings | None = None,
+    service: ArticleService | None = None,
+    agy_runner: AgyRunner | None = None,
+    scheduler: ProactiveScheduler | None = None,
+) -> FastAPI:
+    """Construct and wire FastAPI (Web UI, Capture API, KB & Scheduler MCP, Telegram Bot, Assistant)."""
+    explicit_config = any(x is not None for x in (settings, service, agy_runner, scheduler))
+    cfg = settings or (service.settings if service is not None else get_settings())
+
+    runner = agy_runner or AgyRunner(settings=cfg)
+
+    if service is None:
+        storage = ArticleStorage(cfg.data_dir)
+        scraper = ArticleScraper(cfg.data_dir)
+        enricher = AgyEnricher(cfg, semaphore=runner._global_semaphore)
+        svc = ArticleService(
+            settings=cfg,
+            storage=storage,
+            scraper=scraper,
+            enricher=enricher,
+        )
+    else:
+        svc = service
+        storage = svc.storage
+
+    sched = scheduler or ProactiveScheduler(settings=cfg, runner=runner)
+
+    if explicit_config:
+        storage.init_db()
+        runner.init_db()
+        sched.init_db()
+
+    telegram_bot = TelegramBot(
+        settings=cfg,
+        service=svc,
+        agy_runner=runner,
+        scheduler=sched,
+    )
+    if sched.notify_callback is None:
+        sched.notify_callback = telegram_bot.send_proactive_message
+    svc.add_on_enriched_callback(telegram_bot.on_enriched)
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        storage.init_db()
+        runner.init_db()
+        sched.init_db()
+        sched.seed_default_jobs()
+        svc.start_worker()
+        sched.start()
+        await telegram_bot.start()
+        try:
+            yield
+        finally:
+            await telegram_bot.stop()
+            await sched.stop()
+            await svc.stop_worker()
+
+    application = FastAPI(
+        title="AGY Personal Assistant & WeChat Article Knowledge Base",
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+        lifespan=lifespan,
+    )
+
+    application.state.settings = cfg
+    application.state.storage = storage
+    application.state.service = svc
+    application.state.agy_runner = runner
+    application.state.scheduler = sched
+    application.state.telegram_bot = telegram_bot
+
+    if STATIC_DIR.is_dir():
+        application.mount(
+            "/static",
+            StaticFiles(directory=str(STATIC_DIR)),
+            name="static",
+        )
+
+    application.include_router(create_mcp_router(settings=cfg, storage=storage))
+    application.include_router(create_scheduler_mcp_router(settings=cfg, scheduler=sched))
+    application.include_router(create_web_router(settings=cfg, service=svc))
+
+    return application
+
+
+app = create_app()
+
+
+def main() -> None:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
+    )
+    settings = get_settings()
+    uvicorn.run(
+        create_app(settings=settings),
+        host=settings.host,
+        port=settings.port,
+    )
+
+
+if __name__ == "__main__":
+    main()

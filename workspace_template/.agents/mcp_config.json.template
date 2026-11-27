@@ -1,0 +1,16 @@
+{
+  "mcpServers": {
+    "wechat-kb": {
+      "url": "http://127.0.0.1:8765/mcp",
+      "headers": {
+        "Authorization": "Bearer __MCP_BEARER_TOKEN__"
+      }
+    },
+    "agy-scheduler": {
+      "url": "http://127.0.0.1:8765/mcp/scheduler",
+      "headers": {
+        "Authorization": "Bearer __MCP_BEARER_TOKEN__"
+      }
+    }
+  }
+}

@@ -1,0 +1,116 @@
+{% extends "base.html" %}
+{% block title %}文章列表 · 微信文章知识库{% endblock %}
+
+{% block content %}
+{% if error_message %}
+<div class="alert alert-error">{{ error_message }}</div>
+{% endif %}
+
+<section class="capture-box" aria-label="快速收录">
+  <form class="capture-form" method="post" action="/capture">
+    <input
+      class="input"
+      type="url"
+      name="url"
+      placeholder="粘贴微信公众号或网页文章链接，立即永久存档并自动整理..."
+      required
+    />
+    <input
+      class="input"
+      style="flex: 0.55; min-width: 160px;"
+      type="text"
+      name="note"
+      placeholder="可选：顺手记一条批注"
+    />
+    <button type="submit" class="btn btn-primary">收录文章</button>
+  </form>
+</section>
+
+<div class="toolbar">
+  <form class="search-form" method="get" action="/">
+    {% if active_account %}<input type="hidden" name="account" value="{{ active_account }}" />{% endif %}
+    {% if active_tag %}<input type="hidden" name="tag" value="{{ active_tag }}" />{% endif %}
+    {% if active_status %}<input type="hidden" name="status" value="{{ active_status }}" />{% endif %}
+    {% if active_resonance %}<input type="hidden" name="resonance" value="1" />{% endif %}
+    <input type="hidden" name="sort" value="{{ sort }}" />
+    <input
+      class="input"
+      type="search"
+      name="q"
+      value="{{ query }}"
+      placeholder="全文搜索标题、公众号、摘要、正文或批注..."
+    />
+    <button type="submit" class="btn btn-secondary">搜索</button>
+  </form>
+
+  <div class="sort-tabs" role="tablist" aria-label="排序方式">
+    <a
+      class="sort-tab {% if sort == 'recent' %}active{% endif %}"
+      href="/?sort=recent{% if query %}&q={{ query | urlencode }}{% endif %}{% if active_account %}&account={{ active_account | urlencode }}{% endif %}{% if active_tag %}&tag={{ active_tag | urlencode }}{% endif %}{% if active_status %}&status={{ active_status | urlencode }}{% endif %}{% if active_resonance %}&resonance=1{% endif %}"
+    >最新收录</a>
+    <a
+      class="sort-tab {% if sort == 'resonance' %}active{% endif %}"
+      href="/?sort=resonance{% if query %}&q={{ query | urlencode }}{% endif %}{% if active_account %}&account={{ active_account | urlencode }}{% endif %}{% if active_tag %}&tag={{ active_tag | urlencode }}{% endif %}{% if active_status %}&status={{ active_status | urlencode }}{% endif %}{% if active_resonance %}&resonance=1{% endif %}"
+    >高共鸣优先</a>
+  </div>
+</div>
+
+{% if query or active_account or active_tag or active_status or active_resonance %}
+<div class="active-filters">
+  <span>当前筛选：</span>
+  {% if query %}<span class="filter-chip">关键词：{{ query }}</span>{% endif %}
+  {% if active_account %}<span class="filter-chip">公众号：{{ active_account }}</span>{% endif %}
+  {% if active_tag %}<span class="filter-chip">标签：#{{ active_tag }}</span>{% endif %}
+  {% if active_status %}<span class="filter-chip">状态：{{ active_status }}</span>{% endif %}
+  {% if active_resonance %}<span class="filter-chip">高共鸣 (×2+)</span>{% endif %}
+  <a href="/" style="margin-left:4px;">清除筛选</a>
+</div>
+{% endif %}
+
+{% if articles %}
+<section class="article-list">
+  {% for article in articles %}
+  <article class="article-card">
+    <div class="card-meta-top">
+      <a class="account-badge" href="/?account={{ article.official_account | urlencode }}">
+        {{ article.official_account }}
+      </a>
+      {% if article.capture_count > 1 %}
+      <span class="resonance-badge" title="重复收录代表高共鸣">🔁 ×{{ article.capture_count }}</span>
+      {% endif %}
+      <span class="status-badge status-{{ article.status }}">
+        {% if article.status == 'enriched' %}已整理{% elif article.status == 'failed' %}整理失败{% else %}待整理{% endif %}
+      </span>
+      <span style="margin-left:auto;">{{ article.last_captured_at | short_time }}</span>
+    </div>
+
+    <h2 class="card-title">
+      <a href="/articles/{{ article.id }}">{{ article.title }}</a>
+    </h2>
+
+    {% if article.summary %}
+    <p class="card-summary">{{ article.summary }}</p>
+    {% endif %}
+
+    <div class="card-footer">
+      <div class="card-tags">
+        {% for t in article.tags %}
+        <a class="tag-pill" href="/?tag={{ t | urlencode }}">#{{ t }}</a>
+        {% endfor %}
+      </div>
+      <div class="card-stats">
+        {% if article.annotations_count %}
+        <span>📝 {{ article.annotations_count }} 条批注</span>
+        {% endif %}
+      </div>
+    </div>
+  </article>
+  {% endfor %}
+</section>
+{% else %}
+<div class="empty-state">
+  <p style="font-size:16px;font-weight:600;margin:0 0 6px;">暂无匹配的文章</p>
+  <p style="margin:0;">可以在上方粘贴微信公众号链接直接收录，或通过 Telegram Bot 发送链接。</p>
+</div>
+{% endif %}
+{% endblock %}
