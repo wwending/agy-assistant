@@ -7,6 +7,7 @@ import inspect
 import json
 import logging
 import os
+import re
 import shutil
 import signal
 import sqlite3
@@ -31,6 +32,8 @@ STRIPPED_SECRET_ENV_KEYS: frozenset[str] = frozenset(
         "WEB_PASSWORD",
         "SESSION_SECRET",
         "MCP_BEARER_TOKEN",
+        "QQ_BOT_APP_ID",
+        "QQ_BOT_APP_SECRET",
     }
 )
 
@@ -85,6 +88,30 @@ def _utc_now_iso() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds")
 
 
+def normalize_session_key(key_or_chat_id: int | str, default_channel: str = "telegram") -> str:
+    """Canonicalize a legacy chat ID or a channel-qualified session key."""
+    if isinstance(key_or_chat_id, bool):
+        raise ValueError("session_key must not be a boolean")
+    if isinstance(key_or_chat_id, int):
+        return f"{default_channel}:{key_or_chat_id}"
+    if not isinstance(key_or_chat_id, str):
+        raise TypeError("session_key must be an integer or string")
+    raw = key_or_chat_id.strip()
+    if not raw:
+        raise ValueError("session_key must not be empty")
+    if re.fullmatch(r"-?\d+", raw) or ":" not in raw:
+        return f"{default_channel}:{raw}"
+    return raw
+
+
+def extract_legacy_telegram_chat_id(session_key: str) -> int | None:
+    """Return the numeric chat ID of a Telegram session, if present."""
+    channel, _, chat_id = session_key.strip().partition(":")
+    if channel == "telegram" and re.fullmatch(r"-?\d+", chat_id):
+        return int(chat_id)
+    return None
+
+
 @dataclass
 class AgyStreamEvent:
     """Single parsed streaming event emitted by `agy --output-format stream-json`."""
@@ -119,12 +146,18 @@ class AgyTurnResult:
 class ChatSession:
     """Persisted per-chat Assistant Session state."""
 
-    chat_id: int
+    session_key: str
     conversation_id: str | None
     active_model: str
     last_input_tokens: int
     turn_count: int
     updated_at: str
+    chat_id: int | None = None
+
+    def __post_init__(self) -> None:
+        self.session_key = normalize_session_key(self.session_key)
+        if self.chat_id is None:
+            self.chat_id = extract_legacy_telegram_chat_id(self.session_key)
 
 
 def resolve_model_name(model: str | None, default_model: str) -> str:
@@ -179,14 +212,16 @@ def build_sanitized_env(
 ) -> dict[str, str]:
     """Build a sanitized environment dict for child `agy` processes.
 
-    Explicitly strips host secrets (`TELEGRAM_BOT_TOKEN`, `WEB_PASSWORD`,
-    `SESSION_SECRET`, `MCP_BEARER_TOKEN`), disables CLI auto-update locking,
-    configures proxy & loopback `NO_PROXY`, and sets `HOME`/`USER` when
-    `settings.agy_user` is configured.
+    Strips configured host secret keys and keys ending in `_BOT_SECRET` or
+    `_APP_SECRET` case-insensitively, disables CLI auto-update locking, configures
+    proxy and loopback `NO_PROXY`, and sets `HOME`/`USER` when configured.
     """
     source = os.environ if base_env is None else base_env
     env: dict[str, str] = {
-        key: value for key, value in source.items() if key.upper() not in STRIPPED_SECRET_ENV_KEYS
+        key: value
+        for key, value in source.items()
+        if key.upper() not in STRIPPED_SECRET_ENV_KEYS
+        and not key.upper().endswith(("_BOT_SECRET", "_APP_SECRET"))
     }
 
     env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
@@ -379,20 +414,22 @@ class AgyRunner:
         self._db_lock = threading.RLock()
         self._db_initialized = False
 
-        self._chat_locks: dict[int, asyncio.Lock] = {}
+        self._chat_locks: dict[str, asyncio.Lock] = {}
         self._global_semaphore = asyncio.Semaphore(1)
-        self._active_procs: dict[int, asyncio.subprocess.Process] = {}
-        self._cancelled_chats: set[int] = set()
+        self._active_procs: dict[str, asyncio.subprocess.Process] = {}
+        self._cancelled_chats: set[str] = set()
+        self.active_session_key: str | None = None
 
     @property
     def db_path(self) -> Path:
         return self.settings.assistant_db_path
 
-    def _get_chat_lock(self, chat_id: int) -> asyncio.Lock:
-        lock = self._chat_locks.get(chat_id)
+    def _get_chat_lock(self, chat_id: int | str) -> asyncio.Lock:
+        session_key = normalize_session_key(chat_id)
+        lock = self._chat_locks.get(session_key)
         if lock is None:
             lock = asyncio.Lock()
-            self._chat_locks[chat_id] = lock
+            self._chat_locks[session_key] = lock
         return lock
 
     @contextmanager
@@ -412,13 +449,18 @@ class AgyRunner:
             conn.close()
 
     def init_db(self) -> None:
-        """Initialize the SQLite WAL database and `chat_sessions` table."""
+        """Initialize or migrate the SQLite `chat_sessions` table."""
         with self._db_lock:
             with self._connect() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                columns = {row["name"] for row in conn.execute("PRAGMA table_info(chat_sessions)")}
+                migrate = bool(columns) and "session_key" not in columns
+                table_name = "chat_sessions_migrated" if migrate else "chat_sessions"
                 conn.execute(
-                    """
-                    CREATE TABLE IF NOT EXISTS chat_sessions (
-                        chat_id INTEGER PRIMARY KEY,
+                    f"""
+                    CREATE TABLE IF NOT EXISTS {table_name} (
+                        session_key TEXT PRIMARY KEY,
+                        chat_id INTEGER,
                         conversation_id TEXT,
                         active_model TEXT NOT NULL,
                         last_input_tokens INTEGER NOT NULL DEFAULT 0,
@@ -427,29 +469,40 @@ class AgyRunner:
                     );
                     """
                 )
+                if migrate:
+                    conn.execute(
+                        """
+                        INSERT INTO chat_sessions_migrated (
+                            session_key, chat_id, conversation_id, active_model,
+                            last_input_tokens, turn_count, updated_at
+                        )
+                        SELECT 'telegram:' || CAST(chat_id AS TEXT), chat_id, conversation_id,
+                               active_model, last_input_tokens, turn_count, updated_at
+                        FROM chat_sessions
+                        """
+                    )
+                    conn.execute("DROP TABLE chat_sessions")
+                    conn.execute("ALTER TABLE chat_sessions_migrated RENAME TO chat_sessions")
             self._db_initialized = True
 
     def _ensure_db(self) -> None:
         if not self._db_initialized:
             self.init_db()
 
-    def get_session(self, chat_id: int) -> ChatSession:
-        """Return the persisted ChatSession for `chat_id`, or default state if new."""
+    def get_session(self, chat_id: int | str) -> ChatSession:
+        """Return the persisted session, or default state if new."""
+        session_key = normalize_session_key(chat_id)
         self._ensure_db()
         with self._db_lock:
             with self._connect() as conn:
                 row = conn.execute(
-                    """
-                    SELECT chat_id, conversation_id, active_model, last_input_tokens, turn_count, updated_at
-                    FROM chat_sessions
-                    WHERE chat_id = ?
-                    """,
-                    (chat_id,),
+                    "SELECT * FROM chat_sessions WHERE session_key = ?",
+                    (session_key,),
                 ).fetchone()
 
         if row is None:
             return ChatSession(
-                chat_id=chat_id,
+                session_key=session_key,
                 conversation_id=None,
                 active_model=self.settings.agy_chat_model,
                 last_input_tokens=0,
@@ -457,26 +510,44 @@ class AgyRunner:
                 updated_at=_utc_now_iso(),
             )
 
+        return self._row_to_session(row)
+
+    @staticmethod
+    def _row_to_session(row: sqlite3.Row) -> ChatSession:
         return ChatSession(
-            chat_id=int(row["chat_id"]),
-            conversation_id=row["conversation_id"] or None,
-            active_model=str(row["active_model"] or self.settings.agy_chat_model),
-            last_input_tokens=int(row["last_input_tokens"] or 0),
-            turn_count=int(row["turn_count"] or 0),
-            updated_at=str(row["updated_at"]),
+            session_key=row["session_key"],
+            chat_id=row["chat_id"],
+            conversation_id=row["conversation_id"],
+            active_model=row["active_model"],
+            last_input_tokens=row["last_input_tokens"],
+            turn_count=row["turn_count"],
+            updated_at=row["updated_at"],
         )
 
-    def _save_session(self, session: ChatSession) -> None:
+    def list_sessions(self) -> list[ChatSession]:
+        """Return persisted sessions in reverse chronological order."""
+        self._ensure_db()
+        with self._db_lock:
+            with self._connect() as conn:
+                rows = conn.execute(
+                    "SELECT * FROM chat_sessions ORDER BY updated_at DESC, session_key ASC"
+                ).fetchall()
+        return [self._row_to_session(row) for row in rows]
+
+    def _save_session(self, chat_id: int | str, session: ChatSession) -> None:
+        session_key = normalize_session_key(chat_id)
         self._ensure_db()
         with self._db_lock:
             with self._connect() as conn:
                 conn.execute(
                     """
                     INSERT INTO chat_sessions (
-                        chat_id, conversation_id, active_model, last_input_tokens, turn_count, updated_at
+                        session_key, chat_id, conversation_id, active_model,
+                        last_input_tokens, turn_count, updated_at
                     )
-                    VALUES (?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(chat_id) DO UPDATE SET
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(session_key) DO UPDATE SET
+                        chat_id = excluded.chat_id,
                         conversation_id = excluded.conversation_id,
                         active_model = excluded.active_model,
                         last_input_tokens = excluded.last_input_tokens,
@@ -484,7 +555,8 @@ class AgyRunner:
                         updated_at = excluded.updated_at
                     """,
                     (
-                        session.chat_id,
+                        session_key,
+                        extract_legacy_telegram_chat_id(session_key),
                         session.conversation_id,
                         session.active_model,
                         session.last_input_tokens,
@@ -493,35 +565,36 @@ class AgyRunner:
                     ),
                 )
 
-    def reset_session(self, chat_id: int) -> None:
+    def reset_session(self, chat_id: int | str) -> None:
         """Clear the active `conversation_id` and counters for `chat_id` (`/new`)."""
         session = self.get_session(chat_id)
         session.conversation_id = None
         session.last_input_tokens = 0
         session.turn_count = 0
         session.updated_at = _utc_now_iso()
-        self._save_session(session)
+        self._save_session(chat_id, session)
 
-    def set_model(self, chat_id: int, model: str | None) -> str:
+    def set_model(self, chat_id: int | str, model: str | None) -> str:
         """Switch the default model for `chat_id` (None / 'reset' restores default)."""
         resolved = resolve_model_name(model, self.settings.agy_chat_model)
         session = self.get_session(chat_id)
         session.active_model = resolved
         session.updated_at = _utc_now_iso()
-        self._save_session(session)
+        self._save_session(chat_id, session)
         return resolved
 
-    async def cancel_chat(self, chat_id: int) -> bool:
+    async def cancel_chat(self, chat_id: int | str) -> bool:
         """Cancel any active `agy` subprocess running for `chat_id` (`/stop`).
 
         Sends SIGINT (or terminate on Windows), waits up to 2s, and escalates to
         SIGKILL on the child process group if still alive.
         """
-        proc = self._active_procs.get(chat_id)
+        session_key = normalize_session_key(chat_id)
+        proc = self._active_procs.get(session_key)
         if proc is None or proc.returncode is not None:
             return False
 
-        self._cancelled_chats.add(chat_id)
+        self._cancelled_chats.add(session_key)
         self._signal_process(proc, force=False)
         try:
             await asyncio.wait_for(proc.wait(), timeout=2.0)
@@ -600,7 +673,7 @@ class AgyRunner:
         prompt: str,
         env: dict[str, str],
         cwd: Path,
-        chat_id: int,
+        session_key: str,
         model: str,
         conversation_id: str | None,
     ) -> AsyncIterable[Any]:
@@ -608,12 +681,15 @@ class AgyRunner:
         assert self._stream_runner is not None
         runner = self._stream_runner
         sig = inspect.signature(runner)
+        legacy_chat_id = extract_legacy_telegram_chat_id(session_key)
+        chat_id = legacy_chat_id if legacy_chat_id is not None else session_key
         all_kwargs: dict[str, Any] = {
             "cmd": cmd,
             "prompt": prompt,
             "env": env,
             "cwd": cwd,
             "chat_id": chat_id,
+            "session_key": session_key,
             "model": model,
             "conversation_id": conversation_id,
         }
@@ -672,7 +748,7 @@ class AgyRunner:
     async def _run_cli_turn(
         self,
         *,
-        chat_id: int,
+        session_key: str,
         prompt: str,
         model: str,
         conversation_id: str | None,
@@ -702,7 +778,7 @@ class AgyRunner:
             try:
                 await on_event(ev)
             except Exception as exc:
-                logger.warning("on_event callback failed for chat %s: %s", chat_id, exc)
+                logger.warning("on_event callback failed for session %s: %s", session_key, exc)
 
         if self._stream_runner is not None:
             try:
@@ -711,7 +787,7 @@ class AgyRunner:
                     prompt=compact_prompt if compact_prompt is not None else prompt,
                     env=env,
                     cwd=workspace,
-                    chat_id=chat_id,
+                    session_key=session_key,
                     model=model,
                     conversation_id=conversation_id,
                 ):
@@ -764,7 +840,7 @@ class AgyRunner:
         if os.name != "nt":
             subprocess_kwargs["start_new_session"] = True
 
-        self._cancelled_chats.discard(chat_id)
+        self._cancelled_chats.discard(session_key)
         try:
             proc = await asyncio.create_subprocess_exec(*full_cmd, **subprocess_kwargs)
         except FileNotFoundError as exc:
@@ -789,7 +865,7 @@ class AgyRunner:
                 upgraded_to_deep=upgraded_to_deep,
             )
 
-        self._active_procs[chat_id] = proc
+        self._active_procs[session_key] = proc
         stderr_chunks: list[bytes] = []
 
         async def _drain_stderr() -> None:
@@ -848,15 +924,15 @@ class AgyRunner:
                 except Exception:
                     pass
         finally:
-            if self._active_procs.get(chat_id) is proc:
-                self._active_procs.pop(chat_id, None)
+            if self._active_procs.get(session_key) is proc:
+                self._active_procs.pop(session_key, None)
             try:
                 await asyncio.wait_for(stderr_task, timeout=2.0)
             except Exception:
                 stderr_task.cancel()
 
-        was_cancelled = chat_id in self._cancelled_chats
-        self._cancelled_chats.discard(chat_id)
+        was_cancelled = session_key in self._cancelled_chats
+        self._cancelled_chats.discard(session_key)
         stderr_text = b"".join(stderr_chunks).decode("utf-8", errors="replace").strip()
 
         if timed_out:
@@ -964,7 +1040,7 @@ class AgyRunner:
 
     async def run_turn(
         self,
-        chat_id: int,
+        chat_id: int | str,
         prompt: str,
         *,
         model_override: str | None = None,
@@ -974,6 +1050,7 @@ class AgyRunner:
         on_event: Callable[[AgyStreamEvent], Awaitable[None]] | None = None,
     ) -> AgyTurnResult:
         """Execute a single Assistant turn with per-chat lock & global RAM semaphore."""
+        session_key = normalize_session_key(chat_id)
         self._ensure_db()
         should_auto_compact = False
 
@@ -987,7 +1064,7 @@ class AgyRunner:
                     )
                 )
                 return await self._run_cli_turn(
-                    chat_id=chat_id,
+                    session_key=session_key,
                     prompt=prompt,
                     model=selected_model,
                     conversation_id=None,
@@ -996,9 +1073,9 @@ class AgyRunner:
                     on_event=on_event,
                 )
 
-        chat_lock = self._get_chat_lock(chat_id)
+        chat_lock = self._get_chat_lock(session_key)
         async with chat_lock:
-            session = self.get_session(chat_id)
+            session = self.get_session(session_key)
             upgraded_to_deep = False
             if model_override:
                 selected_model = resolve_model_name(model_override, self.settings.agy_chat_model)
@@ -1009,15 +1086,20 @@ class AgyRunner:
                 selected_model = session.active_model or self.settings.agy_chat_model
 
             async with self._global_semaphore:
-                result = await self._run_cli_turn(
-                    chat_id=chat_id,
-                    prompt=prompt,
-                    model=selected_model,
-                    conversation_id=session.conversation_id,
-                    disable_slash_commands=disable_slash_commands,
-                    upgraded_to_deep=upgraded_to_deep,
-                    on_event=on_event,
-                )
+                prev_active = self.active_session_key
+                self.active_session_key = session_key
+                try:
+                    result = await self._run_cli_turn(
+                        session_key=session_key,
+                        prompt=prompt,
+                        model=selected_model,
+                        conversation_id=session.conversation_id,
+                        disable_slash_commands=disable_slash_commands,
+                        upgraded_to_deep=upgraded_to_deep,
+                        on_event=on_event,
+                    )
+                finally:
+                    self.active_session_key = prev_active
 
             if result.conversation_id:
                 session.conversation_id = result.conversation_id
@@ -1025,7 +1107,7 @@ class AgyRunner:
                 session.last_input_tokens = result.input_tokens
                 session.turn_count += 1
             session.updated_at = _utc_now_iso()
-            self._save_session(session)
+            self._save_session(session_key, session)
 
             threshold = int(self.settings.agy_compact_token_threshold or 0)
             if (
@@ -1048,14 +1130,15 @@ class AgyRunner:
 
     async def compact_session(
         self,
-        chat_id: int,
+        chat_id: int | str,
         instructions: str = "保留当前活跃话题、核心结论、待办与关键细节",
     ) -> AgyTurnResult:
         """Compact the active conversation for `chat_id` via headless `/compact`."""
+        session_key = normalize_session_key(chat_id)
         self._ensure_db()
-        chat_lock = self._get_chat_lock(chat_id)
+        chat_lock = self._get_chat_lock(session_key)
         async with chat_lock:
-            session = self.get_session(chat_id)
+            session = self.get_session(session_key)
             if not session.conversation_id:
                 return AgyTurnResult(
                     conversation_id=None,
@@ -1069,7 +1152,7 @@ class AgyRunner:
             )
             async with self._global_semaphore:
                 result = await self._run_cli_turn(
-                    chat_id=chat_id,
+                    session_key=session_key,
                     prompt=compact_text,
                     model=self.settings.agy_routine_model,
                     conversation_id=session.conversation_id,
@@ -1087,5 +1170,5 @@ class AgyRunner:
                     max(0, int(self.settings.agy_compact_token_threshold) - 1),
                 )
             session.updated_at = _utc_now_iso()
-            self._save_session(session)
+            self._save_session(session_key, session)
             return result
