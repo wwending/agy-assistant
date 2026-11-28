@@ -1,6 +1,6 @@
-# AGY Personal Assistant & WeChat Article Knowledge Base
+# Personal AI Assistant & WeChat Article Knowledge Base
 
-A self-hosted personal AI assistant and private WeChat Official Account article archive with persistent Memory, Proactive Jobs, and permanent offline article preservation, available through multiple messaging Channels and extensible through Plugins.
+A self-hosted personal AI assistant and private WeChat Official Account article archive with persistent Memory, Proactive Jobs, and permanent offline article preservation, available through multiple messaging Channels and extensible through Plugins and pluggable AI Backends.
 
 ## Language
 
@@ -37,6 +37,10 @@ _Avoid_: Favorites, collection, inbox
 **Assistant**:
 The always-on personal AI companion backed by a dedicated server workspace, combining conversational reasoning, Memory, Knowledge Base access, and Proactive Jobs.
 _Avoid_: Chatbot, wrapper, plugin
+
+**AI Backend**:
+A pluggable execution engine powering Assistant reasoning and Article Enrichment (such as a CLI agent, direct LLM API, or disabled pure-archive mode), decoupled from Channels and the Knowledge Base.
+_Avoid_: Hardcoded CLI, runner, model wrapper, agy
 
 **Session**:
 A continuous short-term conversational thread between the user and the Assistant, which can be compacted or reset without losing long-term Memory.
