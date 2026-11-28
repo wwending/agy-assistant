@@ -1,4 +1,4 @@
-"""Send plain-text QQ Official Bot v2 messages."""
+"""Send QQ Official Bot v2 plain-text and native Markdown messages."""
 
 from __future__ import annotations
 
@@ -6,10 +6,12 @@ import logging
 import time
 from collections import OrderedDict
 from collections.abc import Callable
+from typing import Any
 from urllib.parse import quote
 
 import httpx
 
+from ..base import markdown_to_plain_text
 from .auth import QQAuthError, QQTokenManager
 
 logger = logging.getLogger(__name__)
@@ -58,7 +60,7 @@ class QQMessageSender:
         return seq
 
     async def _post(
-        self, scope: str, openid: str, payload: dict[str, str | int]
+        self, scope: str, openid: str, payload: dict[str, Any]
     ) -> dict[str, object] | None:
         if not openid or openid in {".", ".."}:
             raise QQSendError("Invalid QQ message destination")
@@ -97,38 +99,99 @@ class QQMessageSender:
         return body
 
     async def _send_message(
-        self, scope: str, openid: str, text: str, msg_id: str | None, msg_seq: int | None
+        self,
+        scope: str,
+        openid: str,
+        text: str,
+        msg_id: str | None,
+        msg_seq: int | None,
+        *,
+        markdown: bool = False,
     ) -> str | None:
-        payload: dict[str, str | int] = {"content": text, "msg_type": 0}
+        payload: dict[str, Any] = (
+            {"msg_type": 2, "markdown": {"content": text}}
+            if markdown
+            else {"content": text, "msg_type": 0}
+        )
         if msg_id:
             payload.update(msg_id=msg_id, msg_seq=self._reserve_seq(msg_id, msg_seq))
-        result = await self._post(scope, openid, payload)
+        try:
+            result = await self._post(scope, openid, payload)
+        except QQSendError as error:
+            if not markdown or "authentication failed" in str(error):
+                raise
+            logger.warning("QQ native markdown send failed, falling back to plain text: %s", error)
+            fallback_payload: dict[str, Any] = {
+                "content": markdown_to_plain_text(text),
+                "msg_type": 0,
+            }
+            if msg_id:
+                fallback_payload.update(msg_id=msg_id, msg_seq=self._reserve_seq(msg_id, None))
+            result = await self._post(scope, openid, fallback_payload)
         message_id = result.get("id") if result is not None else None
         return str(message_id) if message_id is not None else None
 
     async def send_c2c_message(
-        self, openid: str, text: str, *, msg_id: str | None = None, msg_seq: int | None = None
+        self,
+        openid: str,
+        text: str,
+        *,
+        msg_id: str | None = None,
+        msg_seq: int | None = None,
+        markdown: bool = False,
     ) -> str | None:
-        return await self._send_message("users", openid, text, msg_id, msg_seq)
+        return await self._send_message("users", openid, text, msg_id, msg_seq, markdown=markdown)
 
     async def send_group_message(
-        self, group_openid: str, text: str, *, msg_id: str | None = None, msg_seq: int | None = None
+        self,
+        group_openid: str,
+        text: str,
+        *,
+        msg_id: str | None = None,
+        msg_seq: int | None = None,
+        markdown: bool = False,
     ) -> str | None:
-        return await self._send_message("groups", group_openid, text, msg_id, msg_seq)
+        return await self._send_message(
+            "groups", group_openid, text, msg_id, msg_seq, markdown=markdown
+        )
 
-    async def _send_proactive(self, scope: str, openid: str, text: str) -> bool:
+    async def _send_proactive(
+        self, scope: str, openid: str, text: str, *, markdown: bool = False
+    ) -> bool:
+        payload: dict[str, Any] = (
+            {"msg_type": 2, "markdown": {"content": text}}
+            if markdown
+            else {"content": text, "msg_type": 0}
+        )
         try:
-            await self._post(scope, openid, {"content": text, "msg_type": 0})
+            await self._post(scope, openid, payload)
         except QQSendError as error:
+            if markdown and "authentication failed" not in str(error):
+                logger.warning(
+                    "QQ proactive markdown delivery failed, falling back to plain text: %s",
+                    error,
+                )
+                try:
+                    await self._post(
+                        scope,
+                        openid,
+                        {"content": markdown_to_plain_text(text), "msg_type": 0},
+                    )
+                    return True
+                except QQSendError as fallback_error:
+                    logger.warning("QQ proactive delivery failed: %s", fallback_error)
+                    return False
             logger.warning("QQ proactive delivery failed: %s", error)
             return False
         return True
 
-    async def send_proactive_c2c(self, openid: str, text: str) -> bool:
-        return await self._send_proactive("users", openid, text)
+    async def send_proactive_c2c(self, openid: str, text: str, *, markdown: bool = False) -> bool:
+        return await self._send_proactive("users", openid, text, markdown=markdown)
 
-    async def send_proactive_group(self, group_openid: str, text: str) -> bool:
-        return await self._send_proactive("groups", group_openid, text)
+    async def send_proactive_group(
+        self, group_openid: str, text: str, *, markdown: bool = False
+    ) -> bool:
+        return await self._send_proactive("groups", group_openid, text, markdown=markdown)
 
     async def aclose(self) -> None:
         if self._owns_http and self._http is not None:

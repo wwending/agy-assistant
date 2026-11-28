@@ -298,6 +298,38 @@ async def test_proactive_failures_return_false_without_logging_credentials(failu
     assert SECRET not in caplog.text and TOKEN not in caplog.text
 
 
+async def test_sender_native_markdown_falls_back_to_plain_text_on_api_rejection(caplog):
+    payloads = []
+
+    def respond(request):
+        if request.url.host == "bots.qq.com":
+            return httpx.Response(200, json={"access_token": TOKEN, "expires_in": 7200})
+        body = json.loads(request.content)
+        payloads.append(body)
+        if body.get("msg_type") == 2:
+            return httpx.Response(403, json={"code": 40054005, "message": "markdown not allowed"})
+        return httpx.Response(200, json={"id": "fallback-id"})
+
+    async with http_client(respond) as client:
+        sender = QQMessageSender(
+            token_manager=QQTokenManager("app", SECRET, http_client=client),
+            api_base_url=API,
+            http_client=client,
+        )
+        sent_id = await sender.send_c2c_message("person", "**栖夏**", msg_id="in", markdown=True)
+        proactive_ok = await sender.send_proactive_c2c("person", "**早报**", markdown=True)
+
+    assert sent_id == "fallback-id"
+    assert proactive_ok is True
+    assert payloads == [
+        {"msg_type": 2, "markdown": {"content": "**栖夏**"}, "msg_id": "in", "msg_seq": 1},
+        {"content": "栖夏", "msg_type": 0, "msg_id": "in", "msg_seq": 2},
+        {"msg_type": 2, "markdown": {"content": "**早报**"}},
+        {"content": "早报", "msg_type": 0},
+    ]
+    assert "falling back to plain text" in caplog.text
+
+
 class FakeWebSocket:
     def __init__(self, send_hello=True):
         self.inbound = asyncio.Queue()

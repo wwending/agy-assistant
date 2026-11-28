@@ -435,3 +435,34 @@ async def test_unconfigured_channel_does_not_start_and_preserves_injected_resour
     gateway.stop.assert_awaited_once_with()
     sender.aclose.assert_not_awaited()
     tokens.aclose.assert_not_awaited()
+
+
+async def test_native_markdown_mode_and_plain_text_fallback(qq_app, settings):
+    settings.qq_enable_markdown = True
+    assert qq_app.channel.capabilities.supports_markdown
+    await qq_app.channel.send_message(
+        OutboundMessage(SESSION, "你好，我是**栖夏**，看 https://example.com", "m1")
+    )
+    assert qq_app.messages[-1] == (
+        "/v2/users/person/messages",
+        {
+            "msg_type": 2,
+            "markdown": {"content": "你好，我是**栖夏**，看 example[.]com"},
+            "msg_id": "m1",
+            "msg_seq": 1,
+        },
+    )
+
+    assert await qq_app.channel.send_proactive(SESSION, "### 早报\n- **重点**")
+    assert qq_app.messages[-1] == (
+        "/v2/users/person/messages",
+        {"msg_type": 2, "markdown": {"content": "### 早报\n- **重点**"}},
+    )
+
+    settings.qq_enable_markdown = False
+    assert not qq_app.channel.capabilities.supports_markdown
+    await qq_app.channel.send_message(OutboundMessage(SESSION, "你好，我是**栖夏**", "m2"))
+    assert qq_app.messages[-1] == (
+        "/v2/users/person/messages",
+        {"content": "你好，我是栖夏", "msg_type": 0, "msg_id": "m2", "msg_seq": 1},
+    )

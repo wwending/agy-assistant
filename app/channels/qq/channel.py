@@ -18,6 +18,7 @@ from ..base import (
     MediaAttachment,
     OutboundMessage,
     make_session_key,
+    markdown_to_plain_text,
     parse_session_key,
     sanitize_outbound_urls,
     split_message_chunks,
@@ -131,7 +132,7 @@ class QQChannel(Channel):
         return ChannelCapabilities(
             supports_stream_edit=False,
             allows_plain_urls=self._settings.qq_allow_outbound_urls,
-            supports_markdown=False,
+            supports_markdown=self._settings.qq_enable_markdown,
             supports_proactive_push=True,
             supports_typing_indicator=False,
             supports_media_attachments=True,
@@ -176,6 +177,10 @@ class QQChannel(Channel):
         if event_type == "C2C_MESSAGE_CREATE":
             sender_id = _identifier(author.get("user_openid")) or _identifier(author.get("id"))
             if not sender_id or sender_id not in users:
+                logger.warning(
+                    "QQ C2C message ignored: sender not in ALLOWED_QQ_USER_OPENIDS (user_openid=%s)",
+                    sender_id or "<empty>",
+                )
                 return
             scope, chat_id, chat_type = "c2c", sender_id, "private"
         elif event_type == "GROUP_AT_MESSAGE_CREATE":
@@ -215,6 +220,8 @@ class QQChannel(Channel):
         caps = self.capabilities
         if not caps.allows_plain_urls:
             text = sanitize_outbound_urls(text)
+        if not caps.supports_markdown:
+            text = markdown_to_plain_text(text)
         return split_message_chunks(text, caps.max_message_len)
 
     async def send_message(self, msg: OutboundMessage) -> str | None:
@@ -227,9 +234,10 @@ class QQChannel(Channel):
         if not msg_id and active is not None and active[0] == msg.session_key:
             msg_id = active[1]
         send = self._sender.send_c2c_message if scope == "c2c" else self._sender.send_group_message
+        use_markdown = self._settings.qq_enable_markdown
         sent_id = None
         for chunk in self._chunks(msg.text):
-            chunk_id = await send(openid, chunk, msg_id=msg_id)
+            chunk_id = await send(openid, chunk, msg_id=msg_id, markdown=use_markdown)
             if chunk_id is not None:
                 sent_id = chunk_id
         return sent_id
@@ -255,9 +263,10 @@ class QQChannel(Channel):
         send = (
             self._sender.send_proactive_c2c if scope == "c2c" else self._sender.send_proactive_group
         )
+        use_markdown = self._settings.qq_enable_markdown
         for chunk in chunks:
             try:
-                if not await send(openid, chunk):
+                if not await send(openid, chunk, markdown=use_markdown):
                     return False
             except Exception:
                 logger.warning("QQ proactive delivery failed")
