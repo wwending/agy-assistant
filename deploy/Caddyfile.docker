@@ -1,7 +1,7 @@
-kb.example.com {
+{$PUBLIC_DOMAIN:kb.example.com} {
     encode gzip zstd
 
-    reverse_proxy 127.0.0.1:8765 {
+    reverse_proxy app:8765 {
         flush_interval -1
         transport http {
             read_timeout 120s

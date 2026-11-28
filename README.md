@@ -2,34 +2,40 @@
 
 [![CI](https://github.com/wwending/agy-assistant/actions/workflows/ci.yml/badge.svg)](https://github.com/wwending/agy-assistant/actions/workflows/ci.yml)
 
-A self-hosted **24/7 Personal AI Assistant & WeChat Article Knowledge Base** powered by the Antigravity (`agy`) CLI on Linux. It supports Telegram and native QQ Official Bot v2, with a private Web UI and a Channel interface for future adapters such as Feishu and WeChat Work (WeCom).
+A self-hosted **24/7 Personal AI Assistant & WeChat Article Knowledge Base** deployed Docker-first with a pluggable **AI Backend** (`auto`, `agy`, `none`, extensible for future Codex CLI and direct LLM API adapters). It supports Telegram and native QQ Official Bot v2, with a private Web UI, SQLite-backed password management, and a Channel interface for future adapters such as Feishu and WeChat Work (WeCom).
 
 ## What It Does
 
-1. **Multi-Channel Assistant and Plugin Engine**
+1. **Pluggable AI Backend & Pure Knowledge Base Mode**
+   - `AI_BACKEND=auto` (default) automatically enables the Antigravity (`agy`) CLI when mounted, or degrades cleanly to `none` (Pure Knowledge Base mode) with zero CLI dependencies.
+   - `AI_BACKEND=none` runs full WeChat article **Capture**, offline image archival, Markdown storage, SQLite FTS5 search, Web UI, Telegram/QQ commands, and MCP server without any external CLI.
+   - `AI_BACKEND=agy` enables interactive multi-turn reasoning, background **Enrichment**, and scheduled **Proactive Jobs** via an isolated non-root `assistant` workspace.
+2. **Multi-Channel Assistant and Plugin Engine**
    - The native QQ adapter uses `AssistantRouter`. Telegram keeps its existing message routing and shares the same `PluginManager` for commands and message hooks. Plugins load from `plugins/` and the `agy_assistant.plugins` entry-point group.
-   - Send a standalone article URL to **Capture** it. The service localizes images, archives Markdown (`data/articles/<id>/article.md`), and queues background **Enrichment**. Use `/note <text>` to attach an **Annotation**.
-   - Chat in independent **Sessions** keyed by Channel and destination. Telegram supports typing indicators, streaming draft edits, and enriched context for article-card replies. QQ sends the final reply as plain text and defangs outbound URLs by default.
-2. **OS-Isolated Persistent Workspace (`/home/assistant/agy`)**
-   - Runs the Assistant under a dedicated non-root Linux user (`assistant`), with `--sandbox` enabled by default for interactive turns, stripped host secrets, deterministic `PreToolUse` hooks, and a `SessionStart` hook that injects Beijing time (`Asia/Shanghai`) and recent **Daily Logs**.
+   - Send a standalone article URL to **Capture** it. The service localizes images, archives Markdown (`data/articles/<id>/article.md`), and queues background **Enrichment** when an AI Backend is active. Use `/note <text>` to attach an **Annotation**.
+   - Chat in independent **Sessions** keyed by Channel and destination. Telegram supports typing indicators, streaming draft edits, and enriched context for article-card replies. QQ sends the final reply as plain text (or optional native Markdown) and defangs outbound URLs by default.
+3. **Isolated Persistent Workspace (`/home/assistant/agy`)**
+   - Runs optional CLI backends under a dedicated non-root Linux user (`assistant`), with stripped host secrets, `settings.json` allow/deny rules (`0600`), deterministic `PreToolUse` hooks, and a `SessionStart` hook that injects Beijing time (`Asia/Shanghai`) and recent **Daily Logs**.
    - Sessions share evergreen **Memory** (`MEMORY.md`), append-only **Daily Logs** (`memory/YYYY-MM-DD.md`), and a single **Knowledge Base**. Workspace **Skills** describe workflows the Assistant can follow using tools such as MCP.
-3. **Model Tiering & Auto-Compaction**
+4. **Model Tiering & Auto-Compaction (when using `agy`)**
    - Default interactive chat: `gemini-4-neon-medium`
    - On-demand deep reasoning (`/deep`, `/model neon-high`, or explicit trigger phrases): `gemini-4-neon-high`
    - Background Enrichment, scheduled **Proactive Jobs**, and `/compact`: `gemini-3.8-flash-medium`
    - Automatic headless `/compact` when session input tokens cross `AGY_COMPACT_TOKEN_THRESHOLD` (default `80000`).
-4. **SQLite-Persisted Proactive Jobs & Local MCP**
+5. **SQLite-Persisted Proactive Jobs & Local MCP**
    - Built-in scheduler supporting one-shot reminders (`once`) and daily/weekly/5-field cron schedules (`Asia/Shanghai`), seeded with `morning-brief` (`08:30`) and `nightly-memory-distill` (`23:45`), plus `HEARTBEAT_OK` silent suppression.
    - Each **Proactive Job** targets one Session Key (`target_session_key`). If delivery to a non-Telegram target fails, the app tries the first valid configured Telegram destination once, when available.
-   - Exposes two Streamable HTTP MCP endpoints with clean static Bearer auth:
+   - Exposes two Streamable HTTP MCP endpoints with static Bearer auth:
      - `/mcp` (`wechat-kb`): `list_official_accounts`, `search_articles`, `get_article`, `list_unenriched`, `update_article_metadata`, `add_annotation`
      - `/mcp/scheduler` (`agy-scheduler`): `list_scheduled_jobs`, `create_reminder`, `create_recurring_job`, `delete_scheduled_job`
-5. **Private Web UI & Permanent Markdown Archive**
+6. **Private Web UI, SQLite Password Auth & Permanent Markdown Archive**
    - Password-protected Web UI (`FastAPI` + `Jinja2`) with **Official Account** grouping, **Re-capture** resonance counting (`capture_count`), Chinese-friendly SQLite FTS5 search (`trigram` + short-query fallback), and offline image preservation.
+   - Manage your Web UI password and revoke other browser sessions from `/settings` (stored as a salted `scrypt` hash + `session_version` in SQLite). Recover from forgotten passwords via `/weblogin` on allowlisted Telegram/QQ chats or offline via `python -m app.cli set-password`.
 
 ## Architecture
 
 ```text
+Docker Compose (app + optional --profile caddy + optional docker-compose.agy.yml)
 FastAPI service (app/main.py)
   Channel
     TelegramChannel -> TelegramBot -----+
@@ -37,20 +43,75 @@ FastAPI service (app/main.py)
                        ^                   plugins/ + agy_assistant.plugins entry points
     Future adapters ---+                           |
     (Feishu, WeChat Work)                          v  when propagation continues
-                                         Built-in commands, Capture, and chat
+                                         Built-in commands, Capture, /weblogin, and chat
                                            |   |
-                                           |   +-> AgyRunner -> isolated agy CLI
+                                           |   +-> AI Backend (auto | agy | none | future Codex / LLM API)
                                            |         Separate Sessions by session_key
                                            |         Shared workspace: Memory, Daily Logs, Skills
                                            |         MCP: wechat-kb and agy-scheduler (local HTTP)
                                            v
-    Web UI and Capture API ------------> Shared Knowledge Base (SQLite + Markdown + Enrichment)
+    Web UI (/settings, /login) & API ----> Shared Knowledge Base (SQLite + Markdown + Enrichment)
 
   ProactiveScheduler -> ChannelRegistry -> target_session_key
                                         -> Telegram fallback on primary failure only
 ```
 
-See [the multi-Channel architecture decision](docs/adr/0007-multi-channel-plugin-architecture.md), [the glossary](GLOSSARY.md), and [the contribution guide](CONTRIBUTING.md).
+See [ADR-0007 (Multi-Channel Plugin Architecture)](docs/adr/0007-multi-channel-plugin-architecture.md), [ADR-0008 (Docker-First Deployment & Pluggable AI Backend)](docs/adr/0008-docker-first-deployment-and-pluggable-ai-backend.md), [ADR-0009 (SQLite Web Password & Channel Recovery)](docs/adr/0009-sqlite-web-password-and-channel-one-time-recovery.md), [the glossary](GLOSSARY.md), and [the contribution guide](CONTRIBUTING.md).
+
+## Deployment (Docker Compose — Primary)
+
+The core `Dockerfile` builds a neutral pure-Python image with **no `agy` binary baked in**. Container startup runs an idempotent entrypoint (`deploy/docker-entrypoint.sh`) that initializes `DATA_DIR` and, when an assistant workspace is active, syncs hooks, skills, `settings.json`, and local MCP config without clobbering live `GEMINI.md`, `MEMORY.md`, or `memory/`.
+
+### 1. Quick Start — Pure Knowledge Base Mode
+
+```bash
+cp .env.example .env
+chmod 600 .env
+# Edit .env with WEB_PASSWORD, SESSION_SECRET, MCP_BEARER_TOKEN, PUBLIC_BASE_URL,
+# and optional Telegram / QQ credentials.
+# Tip: to reach a proxy running on the Docker host, set HTTP_PROXY=http://host.docker.internal:7890
+
+docker compose up -d
+```
+
+The service listens on `127.0.0.1:8765` (with a built-in `/health` check). Without `agy` mounted, `AI_BACKEND=auto` starts cleanly in Pure Knowledge Base mode (`none`).
+
+### 2. Optional HTTPS Reverse Proxy (`--profile caddy`)
+
+Set `PUBLIC_DOMAIN=kb.example.com` and `PUBLIC_BASE_URL=https://kb.example.com` in `.env`, point DNS `A`/`AAAA` records to your server, and start with the built-in Caddy profile:
+
+```bash
+docker compose --profile caddy up -d
+```
+
+Caddy (`deploy/Caddyfile.docker`) automatically provisions TLS certificates and reverse-proxies `{$PUBLIC_DOMAIN}` to `app:8765`. If you already run Caddy or Nginx on the host, omit `--profile caddy` and proxy to `127.0.0.1:8765`.
+
+### 3. Optional Antigravity (`agy`) CLI Overlay
+
+To enable the full `agy` Personal Assistant & Enrichment backend while keeping the base Docker image neutral:
+
+1. **(Optional) Personalize via Private Overlay**: Place your personal `GEMINI.md`, `MEMORY.md`, or custom `skills/` inside `./private_overlay/` (gitignored — see [ADR-0006](docs/adr/0006-separate-public-workspace-template-from-private-overlay.md)).
+2. Install `agy` on the host (default `/usr/local/bin/agy`, or set `AGY_HOST_BIN` in `.env`) and start with `docker-compose.agy.yml` (add `--profile caddy` if you also want built-in HTTPS):
+   ```bash
+   docker compose -f docker-compose.yml -f docker-compose.agy.yml up -d
+   ```
+   `docker-compose.agy.yml` sets `AI_BACKEND=agy`, `AGY_ENABLE_SANDBOX=false` (so the container stays unprivileged without `--privileged`), mounts the host `agy` binary read-only, and persists `/home/assistant` in the `assistant_home` named volume.
+3. Complete the one-time Google OAuth login inside the container as the non-root `assistant` user:
+   ```bash
+   docker compose -f docker-compose.yml -f docker-compose.agy.yml exec app \
+     su - assistant -c "agy acp --login"
+   ```
+   *(If outbound Google OAuth requires a host proxy, prepend `HTTP_PROXY=http://host.docker.internal:7890 HTTPS_PROXY=http://host.docker.internal:7890 NO_PROXY=localhost,127.0.0.1` inside the quoted command.)*
+
+### 4. Web UI Password Management & Lockout Recovery
+
+- **Bootstrap**: On first boot, `WEB_PASSWORD` in `.env` is used as the initial login password.
+- **Change password & revoke sessions**: Sign in and open `/settings` to change your Web UI password or log out all other browser devices. Password overrides are stored as salted `scrypt` hashes in SQLite (`data/kb.sqlite3`), superseding `.env` without modifying `.env` or disrupting Telegram, QQ, or MCP Bearer auth.
+- **Forgotten password recovery (Channel)**: Send `/weblogin` from an allowlisted Telegram or QQ chat to receive a 5-minute single-use login link/code, then set a new password in `/settings` within the 10-minute reset window.
+- **Offline CLI fallback**: Reset the Web UI password directly from the host shell:
+  ```bash
+  docker compose exec app python -m app.cli set-password
+  ```
 
 ## Quick Start (Local Development)
 
@@ -85,30 +146,13 @@ Create a QQ bot, enable WebSocket events, and set `QQ_BOT_APP_ID`, `QQ_BOT_APP_S
 
 Send `/ping` from an authorized chat to try the built-in `example_ping` Plugin. See [the Plugin and Channel developer guide](docs/plugin-dev.md) for local discovery, third-party packaging, and new Channel adapters.
 
-## Server Deployment (Debian/Ubuntu + systemd + Caddy)
-
-1. Install Antigravity CLI (`agy`) on the host and deploy this repository to `/opt/wechat-article-kb` (or your preferred `APP_DIR`) with a virtualenv at `/opt/wechat-article-kb/.venv`.
-2. Create `/opt/wechat-article-kb/.env` from `.env.example` (chmod `0600`) and set your secrets, `PUBLIC_BASE_URL`, and `ASSISTANT_NAME`.
-3. **(Optional) Personalize via Private Overlay**: Place your personal `GEMINI.md`, `MEMORY.md`, or custom `skills/` inside `private_overlay/` (gitignored — see [ADR-0006](docs/adr/0006-separate-public-workspace-template-from-private-overlay.md)).
-4. Bootstrap the isolated `assistant` user, `/usr/local/bin/agy`, hooks, settings, and local MCP config:
-   ```bash
-   sudo bash /opt/wechat-article-kb/deploy/setup_assistant_host.sh
-   ```
-5. Complete the one-time Google OAuth login as the `assistant` user:
-   ```bash
-   su - assistant -c "HTTP_PROXY=http://127.0.0.1:7890 HTTPS_PROXY=http://127.0.0.1:7890 NO_PROXY=localhost,127.0.0.1 agy acp --login"
-   ```
-6. Install the systemd unit and Caddy reverse proxy:
-   ```bash
-   PUBLIC_DOMAIN=kb.example.com sudo -E bash /opt/wechat-article-kb/deploy/enable_host_services.sh
-   ```
-
-## Telegram Bot Commands
+## Bot Commands (Telegram & QQ)
 
 | Command | Description |
 | --- | --- |
 | `/new` | Start a new **Session** (long-term `MEMORY.md` is preserved) |
 | `/ping` | Reply with the current Channel and local handler latency (`example_ping` Plugin) |
+| `/weblogin` | Issue a 5-minute single-use Web UI login token for passwordless recovery |
 | `/compact [note]` | Manually compact the active conversation context |
 | `/model [alias\|reset]` | Inspect or switch active model (`neon-med`, `neon-high`, `flash`, `reset`) |
 | `/deep <prompt>` | Force `gemini-4-neon-high` for a single turn |
@@ -117,14 +161,15 @@ Send `/ping` from an authorized chat to try the built-in `example_ping` Plugin. 
 | `/note <text>` | Quietly attach an **Annotation** to a replied or recent article |
 | `/recent`, `/accounts`, `/search <q>` | Browse and search your **Knowledge Base** |
 | `/reenrich` | Reply to an article card to re-run **Enrichment** |
-| `/status`, `/resume [n]` | Inspect KB, assistant, and background batch import status |
+| `/status`, `/resume [n]` | Inspect KB, AI Backend, and background batch import status |
 
 ## Security Model
 
-- **OS User Isolation**: `agy` runs strictly as non-root `assistant`, never as `root`.
-- **Environment Sanitization**: Before spawning `agy`, the app strips `TELEGRAM_BOT_TOKEN`, `WEB_PASSWORD`, `SESSION_SECRET`, `MCP_BEARER_TOKEN`, `QQ_BOT_APP_ID`, `QQ_BOT_APP_SECRET`, and variables matching `*_BOT_SECRET` or `*_APP_SECRET` (case-insensitive). Loopback `NO_PROXY=localhost,127.0.0.1,::1` keeps local MCP traffic off outbound proxies.
-- **Defense in Depth**: Combines `agy --sandbox`, `~/.gemini/antigravity-cli/settings.json` allow/deny rules (`0600`), and a deterministic `PreToolUse` hook blocking secret files, privilege escalation, network exfiltration commands, and hook self-modification.
-- **Public / Private Separation**: `private_overlay/`, `.env*`, `data/`, and exported JSON files are permanently gitignored.
+- **Container & Non-Root Isolation**: Runs in an unprivileged Docker container (no `--privileged` required). Optional `agy` CLI subprocesses drop privileges to the dedicated non-root `assistant` user via `runuser`.
+- **Environment Sanitization**: Before spawning CLI subprocesses, the app strips `TELEGRAM_BOT_TOKEN`, `WEB_PASSWORD`, `SESSION_SECRET`, `MCP_BEARER_TOKEN`, `QQ_BOT_APP_ID`, `QQ_BOT_APP_SECRET`, and variables matching `*_BOT_SECRET` or `*_APP_SECRET` (case-insensitive). Loopback `NO_PROXY=localhost,127.0.0.1,::1` keeps local MCP traffic off outbound proxies.
+- **Defense in Depth**: Combines container boundary, non-root `assistant` user, `~/.gemini/antigravity-cli/settings.json` allow/deny rules (`0600`), and a deterministic `PreToolUse` hook blocking secret files, privilege escalation, network exfiltration commands, and hook self-modification.
+- **SQLite Web Auth & Single-Use Recovery**: Web UI password overrides are hashed with salted `scrypt` in SQLite; password changes bump `session_version` to invalidate old browser cookies immediately. `/weblogin` uses GET confirmation + POST consumption so chat link-preview crawlers cannot burn tokens.
+- **Public / Private Separation**: `private_overlay/`, `.env*`, `data/`, and exported JSON files are permanently gitignored and excluded via `.dockerignore`.
 
 ## License
 

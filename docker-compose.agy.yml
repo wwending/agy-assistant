@@ -1,0 +1,27 @@
+# Optional Docker Compose overlay for mounting a host-installed Antigravity (agy) CLI.
+#
+# Start with agy enabled:
+#   docker compose -f docker-compose.yml -f docker-compose.agy.yml up -d
+#
+# Combine with built-in Caddy HTTPS:
+#   docker compose -f docker-compose.yml -f docker-compose.agy.yml --profile caddy up -d
+#
+# One-time Google OAuth login inside the container as the non-root `assistant` user:
+#   docker compose -f docker-compose.yml -f docker-compose.agy.yml exec app su - assistant -c "agy acp --login"
+# (If outbound traffic requires a host proxy, prepend HTTP_PROXY/HTTPS_PROXY=http://host.docker.internal:7890
+#  and NO_PROXY=localhost,127.0.0.1 inside the quoted command.)
+
+services:
+  app:
+    environment:
+      AI_BACKEND: agy
+      AGY_ENABLE_SANDBOX: "false"
+      AGY_BIN: /usr/local/bin/agy
+      AGY_USER: assistant
+      AGY_WORKSPACE: /home/assistant/agy
+    volumes:
+      - ${AGY_HOST_BIN:-/usr/local/bin/agy}:/usr/local/bin/agy:ro
+      - assistant_home:/home/assistant
+
+volumes:
+  assistant_home:
