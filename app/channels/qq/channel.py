@@ -1,0 +1,227 @@
+"""Adapt QQ group mentions and direct messages to the shared Assistant router."""
+
+from __future__ import annotations
+
+import logging
+import re
+from contextvars import ContextVar
+from typing import TYPE_CHECKING, Any
+
+from ..base import (
+    Channel,
+    ChannelCapabilities,
+    ChatType,
+    InboundMessage,
+    MediaAttachment,
+    OutboundMessage,
+    make_session_key,
+    parse_session_key,
+    sanitize_outbound_urls,
+    split_message_chunks,
+)
+from ..router import extract_urls
+from .auth import QQTokenManager
+from .gateway import QQGatewayClient, WebSocketConnector
+from .sender import QQMessageSender
+
+if TYPE_CHECKING:
+    import httpx
+
+    from app.config import Settings
+
+    from ..router import AssistantRouter
+
+logger = logging.getLogger(__name__)
+_LEADING_MENTION = re.compile(r"^(?:<@!?[^<>\s]+>|@[^\s]+(?:\s+|$))\s*")
+_TARGET = re.compile(r"[^\s:/\\?#%\x00-\x1f\x7f]+")
+
+
+def _identifier(value: object) -> str:
+    return str(value).strip() if type(value) in (str, int) else ""
+
+
+def _destination(session_key: str) -> tuple[str, str]:
+    channel, scope, openid = parse_session_key(session_key)
+    if (
+        channel != "qq"
+        or scope not in ("c2c", "group")
+        or not _TARGET.fullmatch(openid)
+        or openid in {".", ".."}
+    ):
+        raise ValueError("Invalid QQ session key")
+    return scope, openid
+
+
+def _attachments(value: object) -> list[MediaAttachment]:
+    attachments = []
+    if isinstance(value, list):
+        for item in value:
+            if not isinstance(item, dict):
+                continue
+            url = _identifier(item.get("url"))
+            if url.startswith("//"):
+                url = f"https:{url}"
+            attachments.append(
+                MediaAttachment(
+                    filename=_identifier(item.get("filename") or item.get("file_name"))
+                    or "attachment",
+                    content_type=_identifier(item.get("content_type"))
+                    or "application/octet-stream",
+                    url=url or None,
+                )
+            )
+    return attachments
+
+
+class QQChannel(Channel):
+    name = "qq"
+
+    def __init__(
+        self,
+        settings: Settings,
+        router: AssistantRouter,
+        *,
+        token_manager: QQTokenManager | None = None,
+        sender: QQMessageSender | None = None,
+        gateway: QQGatewayClient | None = None,
+        http_client: httpx.AsyncClient | None = None,
+        ws_connect: WebSocketConnector | None = None,
+    ) -> None:
+        self._settings = settings
+        self._router = router
+        self._active_reply: ContextVar[tuple[str, str | None] | None] = ContextVar(
+            "qq_active_reply", default=None
+        )
+        self._owns_tokens = token_manager is None
+        self._tokens = token_manager or QQTokenManager(
+            settings.qq_bot_app_id.strip(),
+            settings.qq_bot_app_secret.strip(),
+            http_client=http_client,
+        )
+        self._owns_sender = sender is None
+        self._sender = sender or QQMessageSender(
+            token_manager=self._tokens,
+            api_base_url=settings.qq_api_base_url,
+            http_client=http_client,
+        )
+        self._gateway = gateway or QQGatewayClient(
+            token_manager=self._tokens,
+            api_base_url=settings.qq_api_base_url,
+            intents=settings.qq_gateway_intents,
+            on_dispatch=self.handle_gateway_event,
+            http_client=http_client,
+            ws_connect=ws_connect,
+        )
+
+    @property
+    def capabilities(self) -> ChannelCapabilities:
+        return ChannelCapabilities(
+            supports_stream_edit=False,
+            allows_plain_urls=self._settings.qq_allow_outbound_urls,
+            supports_markdown=False,
+            supports_proactive_push=True,
+            supports_typing_indicator=False,
+            supports_media_attachments=True,
+            max_message_len=1800,
+        )
+
+    async def start(self) -> None:
+        if self._settings.qq_bot_configured:
+            await self._gateway.start()
+
+    async def stop(self) -> None:
+        try:
+            await self._gateway.stop()
+        finally:
+            try:
+                if self._owns_sender:
+                    await self._sender.aclose()
+            finally:
+                if self._owns_tokens:
+                    await self._tokens.aclose()
+
+    async def handle_gateway_event(self, event_type: str, payload: dict[str, Any]) -> None:
+        if event_type == "GROUP_AT_MESSAGE_CREATE" and not self._settings.qq_allow_group_chat:
+            return
+        author = payload.get("author")
+        if not isinstance(author, dict):
+            author = {}
+        text = str(payload.get("content") or "").strip()
+        users = self._settings.allowed_qq_users
+        chat_type: ChatType
+        if event_type == "C2C_MESSAGE_CREATE":
+            sender_id = _identifier(author.get("user_openid")) or _identifier(author.get("id"))
+            if not sender_id or sender_id not in users:
+                return
+            scope, chat_id, chat_type = "c2c", sender_id, "private"
+        elif event_type == "GROUP_AT_MESSAGE_CREATE":
+            group_id = _identifier(payload.get("group_openid") or payload.get("group_id"))
+            if not group_id or group_id not in self._settings.allowed_qq_groups:
+                return
+            sender_id = _identifier(author.get("member_openid")) or _identifier(author.get("id"))
+            if users and sender_id not in users:
+                return
+            scope, chat_id, chat_type = "group", group_id, "group"
+            text = _LEADING_MENTION.sub("", text, count=1)
+        else:
+            return
+
+        inbound = InboundMessage(
+            channel=self.name,
+            session_key=make_session_key(self.name, chat_id, scope),
+            sender_id=sender_id,
+            chat_id=chat_id,
+            chat_type=chat_type,
+            text=text,
+            message_id=_identifier(payload.get("id")) or None,
+            attachments=_attachments(payload.get("attachments")),
+            urls=extract_urls(text),
+            raw=payload,
+        )
+        token = self._active_reply.set((inbound.session_key, inbound.message_id))
+        try:
+            await self._router.handle_message(inbound)
+        finally:
+            self._active_reply.reset(token)
+
+    def _chunks(self, text: str) -> list[str]:
+        caps = self.capabilities
+        if not caps.allows_plain_urls:
+            text = sanitize_outbound_urls(text)
+        return split_message_chunks(text, caps.max_message_len)
+
+    async def send_message(self, msg: OutboundMessage) -> str | None:
+        try:
+            scope, openid = _destination(msg.session_key)
+        except (TypeError, ValueError):
+            return None
+        msg_id = msg.reply_to_message_id
+        active = self._active_reply.get()
+        if not msg_id and active is not None and active[0] == msg.session_key:
+            msg_id = active[1]
+        send = self._sender.send_c2c_message if scope == "c2c" else self._sender.send_group_message
+        sent_id = None
+        for chunk in self._chunks(msg.text):
+            chunk_id = await send(openid, chunk, msg_id=msg_id)
+            if chunk_id is not None:
+                sent_id = chunk_id
+        return sent_id
+
+    async def send_proactive(self, session_key: str, text: str) -> bool:
+        try:
+            scope, openid = _destination(session_key)
+            chunks = self._chunks(text)
+        except (TypeError, ValueError):
+            return False
+        send = (
+            self._sender.send_proactive_c2c if scope == "c2c" else self._sender.send_proactive_group
+        )
+        delivered = True
+        for chunk in chunks:
+            try:
+                if not await send(openid, chunk):
+                    delivered = False
+            except Exception:
+                logger.warning("QQ proactive delivery failed")
+                delivered = False
+        return delivered

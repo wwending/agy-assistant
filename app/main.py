@@ -10,7 +10,13 @@ from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
 
 from app.agy_runner import AgyRunner
-from app.channels import AssistantRouter, ChannelRegistry, TelegramChannel, parse_session_key
+from app.channels import (
+    AssistantRouter,
+    ChannelRegistry,
+    QQChannel,
+    TelegramChannel,
+    parse_session_key,
+)
 from app.config import Settings, get_settings
 from app.enricher import AgyEnricher
 from app.mcp_server import create_mcp_router
@@ -90,6 +96,9 @@ def create_app(
     )
     telegram_channel = TelegramChannel(telegram_bot)
     channel_registry.register(telegram_channel)
+    qq_channel = QQChannel(settings=cfg, router=router) if cfg.qq_bot_configured else None
+    if qq_channel is not None:
+        channel_registry.register(qq_channel)
 
     if sched.notify_session_callback is None and sched.notify_callback is None:
 
@@ -145,6 +154,7 @@ def create_app(
     application.state.plugin_manager = plugin_manager
     application.state.router = router
     application.state.telegram_channel = telegram_channel
+    application.state.qq_channel = qq_channel
 
     if STATIC_DIR.is_dir():
         application.mount(

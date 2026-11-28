@@ -16,6 +16,15 @@ from .base import (
     sanitize_outbound_urls,
     split_message_chunks,
 )
+from .qq import (
+    QQAuthError,
+    QQChannel,
+    QQGatewayClient,
+    QQGatewayError,
+    QQMessageSender,
+    QQSendError,
+    QQTokenManager,
+)
 from .registry import ChannelRegistry
 from .router import (
     ArticleServiceProtocol,
@@ -39,6 +48,13 @@ __all__ = [
     "InboundMessage",
     "MediaAttachment",
     "OutboundMessage",
+    "QQAuthError",
+    "QQChannel",
+    "QQGatewayClient",
+    "QQGatewayError",
+    "QQMessageSender",
+    "QQSendError",
+    "QQTokenManager",
     "RunnerProtocol",
     "SchedulerProtocol",
     "TelegramChannel",
