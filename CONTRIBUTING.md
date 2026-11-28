@@ -100,7 +100,7 @@ All four commands must exit with status `0` before opening or updating a PR.
 
 ## 5. Security & Public/Private Separation / 安全与公私隔离
 
-- **Never commit secrets or private data**: `.env*`, `data/`, `private_overlay/`, tokens, AppSecrets, cookies, and personal chat/openid identifiers must never enter version control.
+- **Never commit secrets or private data**: `.env` / `.env.*` (except `.env.example`), `data/`, `private_overlay/`, tokens, AppSecrets, cookies, and personal chat/openid identifiers must never enter version control.
 - **Preserve OS & subprocess isolation**: Any new channel secret (such as `TELEGRAM_BOT_TOKEN`, `QQ_BOT_APP_SECRET`, `WEB_PASSWORD`, `SESSION_SECRET`, `MCP_BEARER_TOKEN`) must be stripped from the environment before spawning the isolated `agy` subprocess, and covered by unit tests.
 - **Safe defaults**: New integrations must default to least-privilege access (for example, private-only bot access with explicit allowlists).
 

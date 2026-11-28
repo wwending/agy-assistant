@@ -1,9 +1,11 @@
 name: Deploy
 
 # Safe CD skeleton for self-hosted deployments.
-# - Manual triggers default to dry_run=true.
-# - Release tags (v*.*.*) run pre-deploy verification and require GitHub Environment
-#   protection rules plus environment-scoped secrets before any remote action executes.
+# - Manual triggers (via the GitHub UI branch/tag picker -> github.ref) default to dry_run=true.
+# - Dry-run previews execute in an unbound job (no production Environment deployment record or lock).
+# - Live manual deploys and release tags (v*.*.*) run pre-deploy verification, pin checkout to the
+#   verified commit SHA (preventing TOCTOU), and require GitHub Environment protection rules plus
+#   environment-scoped secrets before any remote action executes.
 # - Never hardcode hostnames, IP addresses, usernames, or credentials in this workflow.
 #
 # Expected GitHub Environment secrets (when enabling live SSH deployment):
@@ -16,11 +18,6 @@ name: Deploy
 on:
   workflow_dispatch:
     inputs:
-      ref:
-        description: "Git ref (branch, tag, or commit SHA) to deploy (defaults to current ref)"
-        required: false
-        default: ""
-        type: string
       environment:
         description: "Target GitHub Environment"
         required: true
@@ -30,7 +27,7 @@ on:
           - staging
           - production
       dry_run:
-        description: "Dry run only (verify and print deployment plan without touching remote host)"
+        description: "Dry run only (verify and print deployment plan without touching remote host or creating an Environment deployment)"
         required: true
         default: true
         type: boolean
@@ -41,20 +38,20 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: deploy-${{ inputs.environment || 'production' }}
-  cancel-in-progress: false
-
 jobs:
   verify:
     name: Pre-Deploy Verification
     runs-on: ubuntu-latest
+    outputs:
+      resolved_sha: ${{ steps.resolve.outputs.sha }}
 
     steps:
       - name: Checkout target ref
         uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.ref || github.ref }}
+
+      - name: Pin verified commit SHA
+        id: resolve
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
       - name: Set up Python 3.11
         uses: actions/setup-python@v5
@@ -75,23 +72,53 @@ jobs:
           mypy app
           pytest -v
 
+  dry_run_preview:
+    name: Dry-Run Preview (${{ inputs.environment || 'production' }})
+    needs: verify
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Print dry-run deployment plan
+        env:
+          TARGET_ENV: ${{ inputs.environment || 'production' }}
+          TARGET_REF: ${{ github.ref_name }}
+          VERIFIED_SHA: ${{ needs.verify.outputs.resolved_sha }}
+        run: |
+          set -euo pipefail
+
+          echo "=== agy-assistant Deployment Dry-Run Preview ==="
+          echo "Event:        ${GITHUB_EVENT_NAME}"
+          echo "Environment:  ${TARGET_ENV}"
+          echo "Target Ref:   ${TARGET_REF}"
+          echo "Verified SHA: ${VERIFIED_SHA}"
+          echo "[DRY-RUN] Pre-deploy verification passed. No Environment deployment or remote change was triggered."
+          echo "[DRY-RUN] Planned remote steps when live deploy is enabled:"
+          echo "  1. Sync repository at ${VERIFIED_SHA} into DEPLOY_APP_DIR"
+          echo "  2. Update virtualenv dependencies (.venv/bin/pip install -e .)"
+          echo "  3. Restart systemd unit (wechat-article-kb.service) and run health check"
+
   deploy:
     name: Deploy (${{ inputs.environment || 'production' }})
     needs: verify
+    if: ${{ github.event_name != 'workflow_dispatch' || !inputs.dry_run }}
     runs-on: ubuntu-latest
     environment: ${{ inputs.environment || 'production' }}
+    concurrency:
+      group: deploy-${{ inputs.environment || 'production' }}
+      cancel-in-progress: false
 
     steps:
-      - name: Checkout target ref
+      - name: Checkout verified commit SHA
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.ref || github.ref }}
+          ref: ${{ needs.verify.outputs.resolved_sha }}
 
       - name: Evaluate deployment guard & execute plan
         env:
           TARGET_ENV: ${{ inputs.environment || 'production' }}
-          TARGET_REF: ${{ inputs.ref || github.ref_name }}
-          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || 'false' }}
+          TARGET_REF: ${{ github.ref_name }}
+          VERIFIED_SHA: ${{ needs.verify.outputs.resolved_sha }}
           HAS_DEPLOY_HOST: ${{ secrets.DEPLOY_HOST != '' }}
           HAS_DEPLOY_USER: ${{ secrets.DEPLOY_USER != '' }}
           HAS_DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY != '' }}
@@ -100,24 +127,14 @@ jobs:
           set -euo pipefail
 
           echo "=== agy-assistant Deployment Guard ==="
-          echo "Event:       ${GITHUB_EVENT_NAME}"
-          echo "Environment: ${TARGET_ENV}"
-          echo "Target Ref:  ${TARGET_REF}"
-          echo "Commit SHA:  ${GITHUB_SHA}"
-          echo "Dry Run:     ${DRY_RUN}"
-
-          if [[ "${DRY_RUN}" == "true" ]]; then
-            echo "[DRY-RUN] Verification succeeded. Skipping remote deployment actions."
-            echo "[DRY-RUN] Planned remote steps when enabled:"
-            echo "  1. Sync repository at ${TARGET_REF} into DEPLOY_APP_DIR"
-            echo "  2. Update virtualenv dependencies (.venv/bin/pip install -e .)"
-            echo "  3. Restart systemd unit (wechat-article-kb.service) and run health check"
-            exit 0
-          fi
+          echo "Event:        ${GITHUB_EVENT_NAME}"
+          echo "Environment:  ${TARGET_ENV}"
+          echo "Target Ref:   ${TARGET_REF}"
+          echo "Verified SHA: ${VERIFIED_SHA}"
 
           if [[ "${HAS_DEPLOY_HOST}" != "true" || "${HAS_DEPLOY_USER}" != "true" || "${HAS_DEPLOY_SSH_KEY}" != "true" || "${HAS_DEPLOY_APP_DIR}" != "true" ]]; then
             echo "::notice::Remote deployment secrets (DEPLOY_HOST, DEPLOY_USER, DEPLOY_SSH_KEY, DEPLOY_APP_DIR) are not configured for environment '${TARGET_ENV}'. Skipping remote deploy safely."
             exit 0
           fi
 
-          echo "::notice::CD skeleton guard passed for '${TARGET_ENV}'. Wire your self-hosted SSH/systemd deploy command in this step once host provisioning is ready."
+          echo "::notice::CD skeleton guard passed for '${TARGET_ENV}' at ${VERIFIED_SHA}. Wire your self-hosted SSH/systemd deploy command in this step once host provisioning is ready."

@@ -29,6 +29,6 @@ Run and verify all local checks before requesting review:
 
 - [ ] Architectural or domain-model changes update `GLOSSARY.md` and/or `docs/adr/`
 - [ ] Changes preserve backward compatibility (or include idempotent SQLite migration + tests)
-- [ ] No secrets, `.env*`, `data/`, or `private_overlay/` files are committed
+- [ ] No secrets, `.env` / `.env.*` (except `.env.example`), `data/`, or `private_overlay/` files are committed
 - [ ] Sensitive credentials remain stripped from isolated `agy` subprocess environments
 - [ ] Relevant documentation (`README.md`, `.env.example`, deploy docs) is updated if user-facing behavior or config changed
