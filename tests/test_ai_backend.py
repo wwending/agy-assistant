@@ -350,7 +350,10 @@ async def test_router_commands_and_chat_in_none_mode(tmp_path: Path) -> None:
 
     # Pure URL capture works 100%
     cap_replies = await router.handle_message(_msg("https://mp.weixin.qq.com/s/RouterPure01"))
-    assert cap_replies[0].text == "已收录：纯知识库文章-RouterPure01"
+    assert cap_replies[0].text.startswith("已收录：纯知识库文章-RouterPure01")
+    assert "公众号：工程笔记" in cap_replies[0].text
+    assert "图片 2 张" in cap_replies[0].text
+    assert "纯知识库模式" in cap_replies[0].text
 
     # KB commands work 100%
     assert "纯知识库文章-RouterPure01" in (await router.handle_message(_msg("/recent")))[0].text

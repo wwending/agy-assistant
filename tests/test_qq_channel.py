@@ -19,6 +19,7 @@ from app.channels import (
 from app.channels.qq.sender import QQShareLink
 from app.config import Settings
 from app.main import create_app
+from app.models import Annotation, ArticleDetail, CaptureResult
 from app.plugins import Plugin, PluginResult, plugin_command
 
 C2C = "C2C_MESSAGE_CREATE"
@@ -295,8 +296,18 @@ class PingPlugin(Plugin):
 async def test_router_dispatches_url_capture_and_plugin_command(qq_app, monkeypatch):
     state = qq_app.app.state
     state.plugin_manager.register(PingPlugin())
+    article = ArticleDetail(
+        id="art-1",
+        canonical_url="https://example.com/article",
+        original_url="https://example.com/article",
+        title="article",
+        official_account="工程笔记",
+        image_count=3,
+        first_captured_at="2026-01-01T00:00:00Z",
+        last_captured_at="2026-01-01T00:00:00Z",
+    )
     capture = AsyncMock(
-        return_value=SimpleNamespace(is_recapture=False, article=SimpleNamespace(title="article"))
+        return_value=CaptureResult(article=article, is_recapture=False, enrichment_queued=True)
     )
     monkeypatch.setattr(state.service, "capture_url", capture)
     link = "https://example.com/article"
@@ -304,10 +315,229 @@ async def test_router_dispatches_url_capture_and_plugin_command(qq_app, monkeypa
     await qq_app.channel.handle_gateway_event(C2C, direct_payload("/ping hi", "plugin"))
     capture.assert_awaited_once_with(link, source="qq")
     assert qq_app.runner_calls == []
-    assert [(msg["content"], msg["msg_id"]) for _, msg in qq_app.messages] == [
-        ("已收录：article", "capture"),
-        ("pong hi", "plugin"),
-    ]
+    assert len(qq_app.messages) == 2
+    capture_msg, plugin_msg = qq_app.messages[0][1], qq_app.messages[1][1]
+    assert capture_msg["msg_id"] == "capture"
+    assert capture_msg["msg_seq"] == 1
+    assert capture_msg["content"].startswith("已收录：article\n")
+    assert "公众号：工程笔记 | 图片 3 张" in capture_msg["content"]
+    assert "正在后台自动整理" in capture_msg["content"]
+    assert "https://" not in capture_msg["content"]
+    assert (plugin_msg["content"], plugin_msg["msg_id"]) == ("pong hi", "plugin")
+
+
+async def test_qq_enrichment_callback_reuses_passive_msg_id_and_sanitizes(qq_app, monkeypatch):
+    state = qq_app.app.state
+    now = 100.0
+    monkeypatch.setattr(state.router, "_clock", lambda: now)
+
+    article = ArticleDetail(
+        id="art-enrich-1",
+        canonical_url="https://mp.weixin.qq.com/s/test1",
+        original_url="https://mp.weixin.qq.com/s/test1",
+        title="如何成为一个逻辑清晰的人",
+        official_account="思维笔记",
+        image_count=4,
+        first_captured_at="2026-01-01T00:00:00Z",
+        last_captured_at="2026-01-01T00:00:00Z",
+    )
+    capture = AsyncMock(
+        return_value=CaptureResult(article=article, is_recapture=False, enrichment_queued=True)
+    )
+    monkeypatch.setattr(state.service, "capture_url", capture)
+
+    await qq_app.channel.handle_gateway_event(
+        C2C, direct_payload("https://mp.weixin.qq.com/s/test1", "cap-msg-1")
+    )
+    assert len(qq_app.messages) == 1
+    assert qq_app.messages[0][1]["msg_id"] == "cap-msg-1"
+    assert qq_app.messages[0][1]["msg_seq"] == 1
+
+    # Enrichment finishes just inside the 5-minute passive reply window.
+    now = 399.0
+    enriched = article.model_copy(
+        update={
+            "status": "enriched",
+            "summary": "用**金字塔原理**先说结论，参考 https://ref.example.com/guide。",
+            "key_takeaways": ["结论先行", "MECE 分类拆解"],
+            "tags": ["逻辑", "表达"],
+            "reuse_contexts": ["周报汇报", "方案评审"],
+        }
+    )
+    await state.service._notify_enriched(enriched)
+
+    assert len(qq_app.messages) == 2
+    path, payload = qq_app.messages[1]
+    assert path == "/v2/users/person/messages"
+    assert payload["msg_type"] == 0
+    assert payload["msg_id"] == "cap-msg-1"
+    assert payload["msg_seq"] == 2
+    content = payload["content"]
+    assert "整理完成：如何成为一个逻辑清晰的人" in content
+    assert "公众号：思维笔记" in content
+    assert "用金字塔原理先说结论" in content
+    assert "**" not in content
+    assert "ref[.]example[.]com/guide" in content
+    assert "https://" not in content
+    assert "• 结论先行" in content
+    assert "• MECE 分类拆解" in content
+    assert "#逻辑 #表达" in content
+    assert "• 周报汇报" in content
+    assert "• 方案评审" in content
+    assert "/note --article art-enrich-1 <内容>" in content
+
+
+async def test_qq_enrichment_falls_back_to_proactive_after_window_or_passive_error(
+    qq_app, settings, monkeypatch
+):
+    state = qq_app.app.state
+    now = 100.0
+    monkeypatch.setattr(state.router, "_clock", lambda: now)
+
+    article = ArticleDetail(
+        id="art-timeout",
+        canonical_url="https://mp.weixin.qq.com/s/timeout",
+        original_url="https://mp.weixin.qq.com/s/timeout",
+        title="超时文章",
+        official_account="深度专栏",
+        image_count=1,
+        first_captured_at="2026-01-01T00:00:00Z",
+        last_captured_at="2026-01-01T00:00:00Z",
+    )
+
+    async def capture_after_fetch(*_args, **_kwargs):
+        nonlocal now
+        now += 90.0
+        return CaptureResult(article=article, is_recapture=False, enrichment_queued=True)
+
+    monkeypatch.setattr(state.service, "capture_url", capture_after_fetch)
+
+    await qq_app.channel.handle_gateway_event(
+        C2C, direct_payload("https://mp.weixin.qq.com/s/timeout", "cap-timeout")
+    )
+    # Five minutes since receipt, but only 210 seconds since the fetch finished.
+    now = 400.0
+    enriched = article.model_copy(
+        update={
+            "status": "enriched",
+            "summary": "超长整理完成后走主动推送",
+            "key_takeaways": ["要点 A"],
+            "tags": ["架构"],
+            "reuse_contexts": ["复盘"],
+        }
+    )
+    await state.service._notify_enriched(enriched)
+
+    assert len(qq_app.messages) == 2
+    _, proactive_payload = qq_app.messages[1]
+    assert "msg_id" not in proactive_payload
+    assert "msg_seq" not in proactive_payload
+    assert "超长整理完成后走主动推送" in proactive_payload["content"]
+
+    # Now test passive reply error fallback inside the 5-minute window
+    article2 = article.model_copy(update={"id": "art-err", "title": "被动失败文章"})
+    monkeypatch.setattr(
+        state.service,
+        "capture_url",
+        AsyncMock(
+            return_value=CaptureResult(article=article2, is_recapture=False, enrichment_queued=True)
+        ),
+    )
+    await qq_app.channel.handle_gateway_event(
+        C2C, direct_payload("https://mp.weixin.qq.com/s/err", "cap-err")
+    )
+    send_c2c = qq_app.channel._sender.send_c2c_message
+    monkeypatch.setattr(
+        qq_app.channel._sender,
+        "send_c2c_message",
+        AsyncMock(side_effect=RuntimeError("msg_id expired")),
+    )
+    await state.service._notify_enriched(
+        article2.model_copy(update={"status": "enriched", "summary": "降级主动推送成功"})
+    )
+    monkeypatch.setattr(qq_app.channel._sender, "send_c2c_message", send_c2c)
+    _, fallback_payload = qq_app.messages[-1]
+    assert "msg_id" not in fallback_payload
+    assert "降级主动推送成功" in fallback_payload["content"]
+
+    # Test recapture card includes existing summary, tags, and annotations
+    recaptured = article2.model_copy(
+        update={
+            "capture_count": 3,
+            "status": "enriched",
+            "summary": "已有摘要内容",
+            "tags": ["复盘", "方法论"],
+            "annotations": [
+                Annotation(
+                    id=1,
+                    article_id="art-err",
+                    content="很有启发的观点",
+                    source="qq",
+                    created_at="2026-01-01T00:00:00Z",
+                )
+            ],
+        }
+    )
+    settings.qq_allow_outbound_urls = True
+    settings.qq_enable_markdown = True
+    monkeypatch.setattr(
+        state.service,
+        "capture_url",
+        AsyncMock(
+            return_value=CaptureResult(
+                article=recaptured, is_recapture=True, enrichment_queued=False
+            )
+        ),
+    )
+    await qq_app.channel.handle_gateway_event(
+        C2C, direct_payload("https://mp.weixin.qq.com/s/err", "cap-recap")
+    )
+    _, recap_payload = qq_app.messages[-1]
+    assert recap_payload["msg_type"] == 2
+    recap_text = recap_payload["markdown"]["content"]
+    assert "已再次收录：被动失败文章（第 3 次）" in recap_text
+    assert "摘要：已有摘要内容" in recap_text
+    assert "标签：#复盘 #方法论" in recap_text
+    assert "• 很有启发的观点" in recap_text
+    assert f"{settings.normalized_base_url}/articles/art-err" in recap_text
+
+
+async def test_qq_enrichment_long_card_preserves_passive_msg_id_across_chunks(qq_app, monkeypatch):
+    state = qq_app.app.state
+    article = ArticleDetail(
+        id="art-long",
+        canonical_url="https://mp.weixin.qq.com/s/long",
+        original_url="https://mp.weixin.qq.com/s/long",
+        title="超长摘要文章",
+        official_account="长文号",
+        image_count=2,
+        first_captured_at="2026-01-01T00:00:00Z",
+        last_captured_at="2026-01-01T00:00:00Z",
+    )
+    monkeypatch.setattr(
+        state.service,
+        "capture_url",
+        AsyncMock(
+            return_value=CaptureResult(article=article, is_recapture=False, enrichment_queued=True)
+        ),
+    )
+    await qq_app.channel.handle_gateway_event(
+        C2C, direct_payload("https://mp.weixin.qq.com/s/long", "cap-long")
+    )
+    await state.service._notify_enriched(
+        article.model_copy(
+            update={
+                "status": "enriched",
+                "summary": "这是一段很长的摘要。" * 260,
+                "key_takeaways": ["核心要点"],
+            }
+        )
+    )
+    # 1 confirmation + >= 2 enriched chunks, all sharing passive msg_id="cap-long"
+    assert len(qq_app.messages) >= 3
+    for idx, (_, payload) in enumerate(qq_app.messages, start=1):
+        assert payload["msg_id"] == "cap-long"
+        assert payload["msg_seq"] == idx
 
 
 @pytest.mark.parametrize("status, code", [(200, 0), (403, 0), (200, 123)])

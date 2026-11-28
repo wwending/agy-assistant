@@ -44,6 +44,8 @@ def test_create_app_wires_shared_components(settings):
     assert state.telegram_channel.bot is state.telegram_bot
     assert state.router.channel_registry is state.channel_registry
     assert state.router.plugin_manager is state.plugin_manager
+    assert state.telegram_bot.on_enriched in state.service._callbacks
+    assert state.router.on_enriched in state.service._callbacks
     assert state.telegram_bot.plugin_manager is state.plugin_manager
     ctx = state.telegram_bot.plugin_context
     assert ctx is state.router.plugin_context

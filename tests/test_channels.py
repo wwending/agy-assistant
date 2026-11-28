@@ -460,6 +460,27 @@ async def test_router_captures_pure_urls_but_sends_prose_to_assistant(service):
     assert service.capture_url.await_count == 2
 
 
+async def test_router_article_cards_follow_channel_urls_and_link_notes_to_original_article(service):
+    channel = RecordingChannel(capabilities=ChannelCapabilities(allows_plain_urls=True))
+    router, _ = build_router(channel, service=service)
+    assert not router.settings.qq_allow_outbound_urls
+    article = service.storage.get_latest_captured_article.return_value
+    service.storage.get_article.return_value = article
+
+    replies = await router.handle_message(inbound("https://example.com"))
+    kb_url = f"{router.settings.normalized_base_url}/articles/{article.id}"
+    assert kb_url in replies[0].text
+    await router.on_enriched(article.model_copy(update={"status": "enriched"}))
+    assert kb_url in channel.sent[-1].text
+
+    service.storage.get_latest_captured_article.return_value = article.model_copy(
+        update={"id": "newer-article"}
+    )
+    await router.handle_message(inbound(f"/note --article {article.id} 要点摘录"))
+    service.storage.get_latest_captured_article.assert_not_called()
+    service.storage.add_annotation.assert_called_once_with(article.id, "要点摘录", source="qq")
+
+
 async def test_router_runner_commands():
     runner = RecordingRunner()
     router, _ = build_router(agy_runner=runner)
@@ -608,3 +629,40 @@ async def test_stream_without_editable_preview_id_sends_final_reply():
     assert [msg.text for msg in channel.sent] == ["first", runner.response]
     assert replies == channel.sent[1:]
     assert channel.edits == []
+
+
+async def test_router_on_enriched_ignores_untracked_and_reports_failure(service):
+    channel = RecordingChannel(
+        capabilities=ChannelCapabilities(allows_plain_urls=False, supports_markdown=False)
+    )
+    router, _ = build_router(channel, service=service)
+    untracked = ArticleDetail(
+        id="other-article",
+        title="Telegram article",
+        canonical_url="https://example.com/tg",
+        original_url="https://example.com/tg",
+        official_account="TG",
+        first_captured_at="2026-01-01",
+        last_captured_at="2026-01-01",
+    )
+    await router.on_enriched(untracked)
+    assert channel.sent == []
+    channel.proactive.assert_not_awaited()
+
+    await router.handle_message(inbound("https://a.com/"))
+    assert len(channel.sent) == 1
+    assert "正在后台自动整理" in channel.sent[0].text
+
+    failed = untracked.model_copy(
+        update={
+            "id": "article",
+            "title": "Test article",
+            "status": "unenriched",
+            "enrichment_error": "agy timeout",
+        }
+    )
+    await router.on_enriched(failed)
+    assert len(channel.sent) == 2
+    assert channel.sent[1].reply_to_message_id == "42"
+    assert "整理未完成" in channel.sent[1].text
+    assert "agy timeout" in channel.sent[1].text
