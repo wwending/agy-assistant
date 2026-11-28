@@ -171,6 +171,12 @@ Send `/ping` from an authorized chat to try the built-in `example_ping` Plugin. 
 - **SQLite Web Auth & Single-Use Recovery**: Web UI password overrides are hashed with salted `scrypt` in SQLite; password changes bump `session_version` to invalidate old browser cookies immediately. `/weblogin` uses GET confirmation + POST consumption so chat link-preview crawlers cannot burn tokens.
 - **Public / Private Separation**: `private_overlay/`, `.env*`, `data/`, and exported JSON files are permanently gitignored and excluded via `.dockerignore`.
 
+## Contributing
+
+First time contributing? Start with the [Contribution Guide](CONTRIBUTING.md) for our Issue-first workflow, docs-first conventions ([`GLOSSARY.md`](GLOSSARY.md) & `docs/adr/`), and Conventional Commits rules.
+
+Before opening a PR, set up your environment via [Quick Start (Local Development)](#quick-start-local-development) and run the [Mandatory Pre-PR Checks](CONTRIBUTING.md#mandatory-pre-pr-checks) (`ruff check .`, `ruff format --check .`, `mypy app`, and `pytest -v --cov=app --cov-report=term-missing`, plus `mypy --platform linux app` and `mypy plugins` when applicable).
+
 ## License
 
 [MIT](LICENSE)
