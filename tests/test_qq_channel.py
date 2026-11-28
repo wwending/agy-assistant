@@ -1,0 +1,437 @@
+import asyncio
+import json
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, create_autospec
+
+import httpx
+import pytest
+
+from app.agy_runner import AgyRunner
+from app.channels import (
+    AssistantRouter,
+    MediaAttachment,
+    OutboundMessage,
+    QQChannel,
+    QQGatewayClient,
+    QQMessageSender,
+    QQTokenManager,
+)
+from app.config import Settings
+from app.main import create_app
+from app.plugins import Plugin, PluginResult, plugin_command
+
+C2C = "C2C_MESSAGE_CREATE"
+GROUP = "GROUP_AT_MESSAGE_CREATE"
+SESSION = "qq:c2c:person"
+TELEGRAM = "telegram:42"
+
+
+@pytest.fixture
+def settings(tmp_path):
+    return Settings(
+        _env_file=None,
+        data_dir=tmp_path / "data",
+        plugins_dir=tmp_path / "plugins",
+        agy_user="",
+        qq_bot_app_id="test-app",
+        qq_bot_app_secret="test-secret",
+        allowed_qq_user_openids=" person , ,person ",
+        allowed_telegram_user_ids="garbage, 42, 43",
+        telegram_bot_token="",
+    )
+
+
+def direct_payload(text, message_id="in"):
+    return {"content": text, "id": message_id, "author": {"user_openid": "person"}}
+
+
+@pytest.mark.parametrize(
+    "users, author, admitted",
+    [
+        ("", {"user_openid": "person"}, False),
+        ("other", {"user_openid": "person"}, False),
+        ("person", {}, False),
+        ("person", {"user_openid": "other", "id": "person"}, False),
+        (" , person , ", {"user_openid": "person"}, True),
+        ("person", {"id": "person"}, True),
+    ],
+)
+async def test_c2c_allowlist_and_normalized_inbound(settings, users, author, admitted):
+    settings.allowed_qq_user_openids = users
+    router = create_autospec(AssistantRouter, instance=True)
+    channel = QQChannel(settings, router)
+    payload = {
+        "id": 123,
+        "author": author,
+        "content": "  See https://example.com/a  ",
+        "attachments": [
+            {"filename": "photo.png", "content_type": "image/png", "url": "//example.com/photo"},
+            None,
+            {"file_name": "readme.txt"},
+        ],
+    }
+    await channel.handle_gateway_event(C2C, payload)
+    if not admitted:
+        router.handle_message.assert_not_awaited()
+        return
+    router.handle_message.assert_awaited_once()
+    (msg,) = router.handle_message.await_args.args
+    assert (msg.channel, msg.session_key, msg.sender_id, msg.chat_id, msg.chat_type) == (
+        "qq",
+        SESSION,
+        "person",
+        "person",
+        "private",
+    )
+    assert (msg.text, msg.urls, msg.message_id) == (
+        "See https://example.com/a",
+        ["https://example.com/a"],
+        "123",
+    )
+    assert msg.raw is payload
+    assert msg.attachments == [
+        MediaAttachment("photo.png", "image/png", url="https://example.com/photo"),
+        MediaAttachment("readme.txt"),
+    ]
+
+
+async def test_group_allowlists_and_leading_mentions(settings):
+    settings.allowed_qq_group_openids = " team, , team "
+    router = create_autospec(AssistantRouter, instance=True)
+    channel = QQChannel(settings, router)
+    payload = {"group_openid": "team", "author": {"member_openid": "person"}, "id": "group-msg"}
+    assert not settings.qq_allow_group_chat
+    await channel.handle_gateway_event(GROUP, payload)
+    settings.qq_allow_group_chat = True
+    await channel.handle_gateway_event(GROUP, {**payload, "group_openid": ""})
+    await channel.handle_gateway_event(GROUP, {**payload, "group_openid": "wrong-team"})
+    await channel.handle_gateway_event(GROUP, {**payload, "author": {"member_openid": "other"}})
+    settings.allowed_qq_group_openids = ""
+    await channel.handle_gateway_event(GROUP, payload)
+    settings.allowed_qq_group_openids = "team"
+    router.handle_message.assert_not_awaited()
+
+    for index, prefix in enumerate(("<@!bot_id>", "<@bot_id>", "@robot")):
+        await channel.handle_gateway_event(
+            GROUP, {**payload, "id": f"group-msg-{index}", "content": f"  {prefix} \n /help"}
+        )
+    settings.allowed_qq_user_openids = ""
+    await channel.handle_gateway_event(
+        GROUP, {"group_id": "team", "author": {"id": "other"}, "content": "<@bot_id>/help"}
+    )
+    messages = [call.args[0] for call in router.handle_message.await_args_list]
+    assert len(messages) == 4
+    assert all(
+        (msg.session_key, msg.chat_type, msg.text) == ("qq:group:team", "group", "/help")
+        for msg in messages
+    )
+    assert [msg.sender_id for msg in messages] == ["person", "person", "person", "other"]
+
+
+@pytest.mark.parametrize("event", [C2C, GROUP])
+async def test_inbound_dedup_uses_bounded_sliding_ttl(settings, event):
+    settings.qq_allow_group_chat = True
+    settings.allowed_qq_group_openids = "team"
+    router = create_autospec(AssistantRouter, instance=True)
+    now = 0.0
+    channel = QQChannel(
+        settings, router, dedup_ttl_seconds=5, dedup_max_entries=2, clock=lambda: now
+    )
+    payload = {
+        "group_openid": "team",
+        "author": {"user_openid": "person", "member_openid": "person"},
+    }
+
+    async def deliver(msg_id):
+        await channel.handle_gateway_event(event, {**payload, "id": msg_id})
+
+    await asyncio.gather(deliver("a"), deliver("a"))
+    await deliver("b")
+    now = 4
+    await deliver("a")
+    await deliver("c")
+    await deliver("b")
+    now = 9
+    await deliver("b")
+    await deliver("")
+    await deliver("")
+    assert [call.args[0].message_id for call in router.handle_message.await_args_list] == [
+        "a",
+        "b",
+        "c",
+        "b",
+        "b",
+        None,
+        None,
+    ]
+
+
+@pytest.fixture
+async def qq_app(settings, monkeypatch):
+    messages = []
+    runner_calls = []
+
+    def stream(*, prompt, **kwargs):
+        runner_calls.append(prompt)
+        return [
+            {
+                "type": "step_update",
+                "step_update": {"step_type": "agent_response", "text_delta": "temporary preview"},
+            },
+            {"type": "result", "status": "success", "response": prompt},
+        ]
+
+    class FakeQQAPI:
+        status = 200
+        code = 0
+
+        def __call__(self, request):
+            if request.url.host == "bots.qq.com":
+                return httpx.Response(200, json={"access_token": "test-token", "expires_in": 7200})
+            messages.append((request.url.path, json.loads(request.content)))
+            return httpx.Response(
+                self.status, json={"id": f"sent-{len(messages)}", "code": self.code}
+            )
+
+    fake_api = FakeQQAPI()
+    runner = AgyRunner(settings, stream_runner=stream)
+    app = create_app(settings=settings, agy_runner=runner)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(fake_api)) as client:
+        sender = QQMessageSender(
+            token_manager=QQTokenManager("test-app", "test-secret", http_client=client),
+            api_base_url=settings.qq_api_base_url,
+            http_client=client,
+        )
+        monkeypatch.setattr(app.state.qq_channel, "_sender", sender)
+        yield SimpleNamespace(
+            app=app,
+            channel=app.state.qq_channel,
+            messages=messages,
+            runner_calls=runner_calls,
+            api=fake_api,
+        )
+
+
+@pytest.mark.parametrize("urls_allowed", [False, True])
+async def test_direct_reply_formats_and_chunks_without_losing_passive_id(
+    qq_app, settings, urls_allowed
+):
+    settings.qq_allow_outbound_urls = urls_allowed
+    caps = qq_app.channel.capabilities
+    assert caps.allows_plain_urls == urls_allowed
+    assert not caps.supports_stream_edit and not caps.supports_markdown
+    assert caps.supports_media_attachments and caps.supports_proactive_push
+    assert not caps.supports_typing_indicator and caps.max_message_len == 1800
+    content = "x" * 3601 + " https://example.com/a"
+    expected = content if urls_allowed else content.replace("https://example.com", "example[.]com")
+    assert (
+        await qq_app.channel.send_message(OutboundMessage(SESSION, content, "original")) == "sent-3"
+    )
+    payloads = [payload for _, payload in qq_app.messages]
+    assert "".join(data["content"] for data in payloads) == expected
+    assert [data["msg_id"] for data in payloads] == ["original"] * 3
+    assert [data["msg_seq"] for data in payloads] == [1, 2, 3]
+    assert [len(data["content"]) for data in payloads][:2] == [1800, 1800]
+
+
+async def test_router_and_agy_runner_send_full_final_turn_in_passive_chunks(qq_app):
+    text = "x" * 3601
+    await qq_app.channel.handle_gateway_event(C2C, direct_payload(text))
+    assert qq_app.runner_calls == [text]
+    payloads = [payload for _, payload in qq_app.messages]
+    assert "".join(data["content"] for data in payloads) == text
+    assert [(data["msg_id"], data["msg_seq"]) for data in payloads] == [
+        ("in", 1),
+        ("in", 2),
+        ("in", 3),
+    ]
+    await qq_app.channel.send_message(OutboundMessage(SESSION, "outside dispatch"))
+    assert qq_app.messages[-1][1] == {"content": "outside dispatch", "msg_type": 0}
+
+
+async def test_concurrent_reply_contexts_are_isolated(settings):
+    router = create_autospec(AssistantRouter, instance=True)
+    sender = create_autospec(QQMessageSender, instance=True)
+    channel = QQChannel(settings, router, sender=sender)
+    both_arrived = asyncio.Event()
+    messages = []
+
+    async def handle(msg):
+        messages.append(msg)
+        if len(messages) == 2:
+            both_arrived.set()
+        await both_arrived.wait()
+        await channel.send_message(OutboundMessage(msg.session_key, msg.text))
+        await channel.send_message(OutboundMessage("qq:c2c:other", "cross-session"))
+
+    router.handle_message.side_effect = handle
+    await asyncio.wait_for(
+        asyncio.gather(
+            channel.handle_gateway_event(C2C, direct_payload("first", "first-id")),
+            channel.handle_gateway_event(C2C, direct_payload("second", "second-id")),
+        ),
+        2,
+    )
+    assert sorted(
+        (call.args[1], call.kwargs["msg_id"]) for call in sender.send_c2c_message.await_args_list
+    ) == [
+        ("cross-session", None),
+        ("cross-session", None),
+        ("first", "first-id"),
+        ("second", "second-id"),
+    ]
+
+
+class PingPlugin(Plugin):
+    name = "ping"
+
+    @plugin_command("ping")
+    async def ping(self, msg, arg, ctx):
+        assert msg.channel == "qq"
+        return PluginResult(reply_text=f"pong {arg}")
+
+
+async def test_router_dispatches_url_capture_and_plugin_command(qq_app, monkeypatch):
+    state = qq_app.app.state
+    state.plugin_manager.register(PingPlugin())
+    capture = AsyncMock(
+        return_value=SimpleNamespace(is_recapture=False, article=SimpleNamespace(title="article"))
+    )
+    monkeypatch.setattr(state.service, "capture_url", capture)
+    link = "https://example.com/article"
+    await qq_app.channel.handle_gateway_event(C2C, direct_payload(link, "capture"))
+    await qq_app.channel.handle_gateway_event(C2C, direct_payload("/ping hi", "plugin"))
+    capture.assert_awaited_once_with(link, source="qq")
+    assert qq_app.runner_calls == []
+    assert [(msg["content"], msg["msg_id"]) for _, msg in qq_app.messages] == [
+        ("已收录：article", "capture"),
+        ("pong hi", "plugin"),
+    ]
+
+
+@pytest.mark.parametrize("status, code", [(200, 0), (403, 0), (200, 123)])
+async def test_scheduled_job_targets_qq_and_uses_telegram_only_on_failure(
+    qq_app, monkeypatch, status, code
+):
+    state = qq_app.app.state
+    qq_app.api.status = status
+    qq_app.api.code = code
+    telegram = AsyncMock(return_value=True)
+    monkeypatch.setattr(state.telegram_channel, "send_proactive", telegram)
+    job = state.scheduler.add_once_job(SESSION, "QQ job", "2030-01-01T08:00:00+08:00", "job output")
+
+    assert await state.scheduler.run_job_now(job.id) == "job output"
+    assert qq_app.messages == [
+        ("/v2/users/person/messages", {"content": "job output", "msg_type": 0})
+    ]
+    if status == 200 and code == 0:
+        telegram.assert_not_awaited()
+    else:
+        telegram.assert_awaited_once_with(TELEGRAM, "[Fallback from qq] job output")
+
+
+async def test_proactive_chunking_and_invalid_targets(qq_app, settings):
+    for invalid in ("", "qq:c2c:", "qq:c2c:/path", "qq:c2c:more:parts", "qq:person", TELEGRAM):
+        assert not await qq_app.channel.send_proactive(invalid, "invalid")
+        assert await qq_app.channel.send_message(OutboundMessage(invalid, "invalid")) is None
+    assert not qq_app.messages
+    settings.qq_allow_group_chat = True
+    settings.allowed_qq_group_openids = "team"
+    assert await qq_app.channel.send_proactive("qq:group:team", "x" * 1800 + "https://example.com")
+    assert qq_app.messages == [
+        ("/v2/groups/team/messages", {"content": "x" * 1800, "msg_type": 0}),
+        ("/v2/groups/team/messages", {"content": "example[.]com", "msg_type": 0}),
+    ]
+
+
+@pytest.mark.parametrize("failure", [False, RuntimeError("send failed")])
+async def test_proactive_returns_false_when_a_chunk_fails(qq_app, monkeypatch, failure):
+    send = AsyncMock(side_effect=[True, failure, True])
+    monkeypatch.setattr(qq_app.channel._sender, "send_proactive_c2c", send)
+    assert not await qq_app.channel.send_proactive(SESSION, "x" * 3601)
+    assert [len(call.args[1]) for call in send.await_args_list] == [1800, 1800]
+
+
+@pytest.mark.parametrize(
+    "session_key, enable_groups",
+    [("qq:group:team", False), ("qq:group:other", True), ("qq:c2c:other", False)],
+)
+async def test_proactive_denial_triggers_registry_fallback(
+    qq_app, settings, monkeypatch, caplog, session_key, enable_groups
+):
+    settings.qq_allow_group_chat = enable_groups
+    settings.allowed_qq_group_openids = "team"
+    state = qq_app.app.state
+    telegram = AsyncMock(return_value=True)
+    monkeypatch.setattr(state.telegram_channel, "send_proactive", telegram)
+
+    assert not await qq_app.channel.send_proactive(session_key, "denied")
+    assert await state.channel_registry.send_proactive(
+        session_key, "denied", fallback_session_key=TELEGRAM
+    ) == (True, TELEGRAM)
+    assert not qq_app.messages
+    assert "QQ proactive delivery denied" in caplog.text
+    telegram.assert_awaited_once_with(TELEGRAM, "[Fallback from qq] denied")
+
+
+async def test_uppercase_qq_destination_preserves_openid_case(qq_app, settings):
+    settings.allowed_qq_user_openids = "Person"
+    assert await qq_app.channel.send_proactive("QQ:C2C:Person", "hello")
+    assert qq_app.messages[0][0] == "/v2/users/Person/messages"
+
+
+@pytest.mark.parametrize("configured", [False, True])
+async def test_app_registration_and_lifespan(settings, monkeypatch, configured):
+    if not configured:
+        settings.qq_bot_app_secret = " "
+    app = create_app(settings=settings)
+    state = app.state
+    assert state.channel_registry.get("qq") is state.qq_channel
+    assert isinstance(state.qq_channel, QQChannel) is configured
+    qq_start, qq_stop = AsyncMock(), AsyncMock()
+    tg_start, tg_stop = AsyncMock(), AsyncMock()
+    monkeypatch.setattr(QQGatewayClient, "start", qq_start)
+    monkeypatch.setattr(QQGatewayClient, "stop", qq_stop)
+    monkeypatch.setattr(state.telegram_bot, "start", tg_start)
+    monkeypatch.setattr(state.telegram_bot, "stop", tg_stop)
+    async with app.router.lifespan_context(app):
+        assert qq_start.await_count == int(configured)
+        tg_start.assert_awaited_once_with()
+        qq_stop.assert_not_awaited()
+        tg_stop.assert_not_awaited()
+    assert qq_stop.await_count == int(configured)
+    tg_stop.assert_awaited_once_with()
+
+
+def test_settings_switch_between_production_and_sandbox(settings):
+    assert settings.qq_bot_configured
+    assert settings.qq_gateway_intents == 1 << 25
+    assert settings.qq_api_base_url == "https://api.sgroup.qq.com"
+    settings.qq_bot_sandbox = True
+    assert settings.qq_api_base_url == "https://sandbox.api.sgroup.qq.com"
+
+
+def test_settings_repr_hides_qq_app_secret():
+    settings = Settings(_env_file=None, qq_bot_app_secret="super-secret")
+    assert settings.qq_bot_app_secret == "super-secret"
+    assert "super-secret" not in repr(settings)
+
+
+async def test_unconfigured_channel_does_not_start_and_preserves_injected_resources(settings):
+    settings.qq_bot_app_id = ""
+    gateway = create_autospec(QQGatewayClient, instance=True)
+    sender = create_autospec(QQMessageSender, instance=True)
+    tokens = create_autospec(QQTokenManager, instance=True)
+    channel = QQChannel(
+        settings,
+        create_autospec(AssistantRouter, instance=True),
+        gateway=gateway,
+        sender=sender,
+        token_manager=tokens,
+    )
+    await channel.start()
+    await channel.stop()
+    gateway.start.assert_not_awaited()
+    gateway.stop.assert_awaited_once_with()
+    sender.aclose.assert_not_awaited()
+    tokens.aclose.assert_not_awaited()

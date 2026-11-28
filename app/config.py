@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -26,6 +27,14 @@ class Settings(BaseSettings):
     mcp_bearer_token: str = "change-me-mcp-token"
     telegram_bot_token: str = ""
     allowed_telegram_user_ids: str = ""
+    qq_bot_app_id: str = ""
+    qq_bot_app_secret: str = Field(default="", repr=False)
+    qq_bot_sandbox: bool = False
+    allowed_qq_user_openids: str = ""
+    qq_allow_group_chat: bool = False
+    allowed_qq_group_openids: str = ""
+    qq_allow_outbound_urls: bool = False
+    qq_gateway_intents: int = 1 << 25  # GROUP_AND_C2C_EVENT
     http_proxy: str = ""
     codex_bin: str = "/root/.local/bin/codex"
     codex_model: str = ""
@@ -47,6 +56,28 @@ class Settings(BaseSettings):
     morning_brief_enabled: bool = True
     morning_brief_time: str = "08:30"
     nightly_memory_time: str = "23:45"
+
+    @property
+    def qq_api_base_url(self) -> str:
+        if self.qq_bot_sandbox:
+            return "https://sandbox.api.sgroup.qq.com"
+        return "https://api.sgroup.qq.com"
+
+    @property
+    def qq_bot_configured(self) -> bool:
+        return bool(self.qq_bot_app_id.strip() and self.qq_bot_app_secret.strip())
+
+    @property
+    def allowed_qq_users(self) -> set[str]:
+        return {
+            openid for part in self.allowed_qq_user_openids.split(",") if (openid := part.strip())
+        }
+
+    @property
+    def allowed_qq_groups(self) -> set[str]:
+        return {
+            openid for part in self.allowed_qq_group_openids.split(",") if (openid := part.strip())
+        }
 
     @property
     def allowed_tg_ids(self) -> set[int]:
