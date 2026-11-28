@@ -8,7 +8,7 @@ Thank you for contributing to **agy-assistant**! This guide defines our collabor
 
 We follow **GitHub Flow** with an **Issue-first** rule:
 
-1. **Start with an Issue.** After the requirement is agreed, reuse or open an Issue before implementation. Use the [issue tracker guide](docs/agents/issue-tracker.md) for issue lookup, creation, and local tracking if GitHub is unavailable. Issue templates in `.github/ISSUE_TEMPLATE/` cover these cases.
+1. **Start with an Issue.** After the requirement is agreed, reuse or open an Issue before the first edit. Apply this to every repository change, including README-only changes. Use the [issue tracker guide](docs/agents/issue-tracker.md) for issue lookup, creation, and local tracking if GitHub is unavailable. Issue templates in `.github/ISSUE_TEMPLATE/` cover these cases.
    - **Bug Report** for defects or regressions
    - **Feature Request** for enhancements or new integrations
    - **RFC / ADR Proposal** for architectural changes, schema changes, or new domain terms
