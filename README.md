@@ -1,16 +1,18 @@
 # agy-assistant
 
-A self-hosted **24/7 Personal AI Assistant & WeChat Article Knowledge Base** powered by the Antigravity (`agy`) CLI on a Linux server, unified behind a single Telegram Bot and a private Web UI.
+[![CI](https://github.com/wwending/agy-assistant/actions/workflows/ci.yml/badge.svg)](https://github.com/wwending/agy-assistant/actions/workflows/ci.yml)
+
+A self-hosted **24/7 Personal AI Assistant & WeChat Article Knowledge Base** powered by the Antigravity (`agy`) CLI on Linux. It supports Telegram and native QQ Official Bot v2, with a private Web UI and a Channel interface for future adapters such as Feishu and WeChat Work (WeCom).
 
 ## What It Does
 
-1. **Unified Telegram Bot (Smart Routing)**
-   - **Pure article URL** → Instantly scrapes, localizes images, archives permanent Markdown (`data/articles/<id>/article.md`), and queues background **Enrichment** via `agy` CLI (`gemini-3.8-flash-medium`).
-   - **`/note <text>`** → Quietly attaches an **Annotation** to the replied article card (or most recently captured article).
-   - **Free-form text, photos/documents, URL + commentary, or replying to an article card** → Streams directly to your isolated **Assistant** backed by `agy --output-format stream-json`, with live typing indicators, throttled draft edits, and automatic article context injection.
+1. **Multi-Channel Assistant and Plugin Engine**
+   - The native QQ adapter uses `AssistantRouter`. Telegram keeps its existing message routing and shares the same `PluginManager` for commands and message hooks. Plugins load from `plugins/` and the `agy_assistant.plugins` entry-point group.
+   - Send a standalone article URL to **Capture** it. The service localizes images, archives Markdown (`data/articles/<id>/article.md`), and queues background **Enrichment**. Use `/note <text>` to attach an **Annotation**.
+   - Chat in independent **Sessions** keyed by Channel and destination. Telegram supports typing indicators, streaming draft edits, and enriched context for article-card replies. QQ sends the final reply as plain text and defangs outbound URLs by default.
 2. **OS-Isolated Persistent Workspace (`/home/assistant/agy`)**
-   - Runs every `agy` turn under a dedicated non-root Linux user (`assistant`) with `--sandbox`, stripped host secrets (`TELEGRAM_BOT_TOKEN`, `WEB_PASSWORD`, `SESSION_SECRET`, `MCP_BEARER_TOKEN`), deterministic `PreToolUse` security hooks, and a `SessionStart` hook injecting Beijing time (`Asia/Shanghai`) and recent **Daily Logs**.
-   - Maintains evergreen **Memory** (`MEMORY.md`) alongside append-only **Daily Logs** (`memory/YYYY-MM-DD.md`).
+   - Runs the Assistant under a dedicated non-root Linux user (`assistant`), with `--sandbox` enabled by default for interactive turns, stripped host secrets, deterministic `PreToolUse` hooks, and a `SessionStart` hook that injects Beijing time (`Asia/Shanghai`) and recent **Daily Logs**.
+   - Sessions share evergreen **Memory** (`MEMORY.md`), append-only **Daily Logs** (`memory/YYYY-MM-DD.md`), and a single **Knowledge Base**. Workspace **Skills** describe workflows the Assistant can follow using tools such as MCP.
 3. **Model Tiering & Auto-Compaction**
    - Default interactive chat: `gemini-4-neon-medium`
    - On-demand deep reasoning (`/deep`, `/model neon-high`, or explicit trigger phrases): `gemini-4-neon-high`
@@ -18,6 +20,7 @@ A self-hosted **24/7 Personal AI Assistant & WeChat Article Knowledge Base** pow
    - Automatic headless `/compact` when session input tokens cross `AGY_COMPACT_TOKEN_THRESHOLD` (default `80000`).
 4. **SQLite-Persisted Proactive Jobs & Local MCP**
    - Built-in scheduler supporting one-shot reminders (`once`) and daily/weekly/5-field cron schedules (`Asia/Shanghai`), seeded with `morning-brief` (`08:30`) and `nightly-memory-distill` (`23:45`), plus `HEARTBEAT_OK` silent suppression.
+   - Each **Proactive Job** targets one Session Key (`target_session_key`). If delivery to a non-Telegram target fails, the app tries the first valid configured Telegram destination once, when available.
    - Exposes two Streamable HTTP MCP endpoints with clean static Bearer auth:
      - `/mcp` (`wechat-kb`): `list_official_accounts`, `search_articles`, `get_article`, `list_unenriched`, `update_article_metadata`, `add_annotation`
      - `/mcp/scheduler` (`agy-scheduler`): `list_scheduled_jobs`, `create_reminder`, `create_recurring_job`, `delete_scheduled_job`
@@ -27,28 +30,33 @@ A self-hosted **24/7 Personal AI Assistant & WeChat Article Knowledge Base** pow
 ## Architecture
 
 ```text
-Telegram User (@your_bot)
-   │
-   ▼
-FastAPI Daemon (app/main.py — systemd behind Caddy)
-   ├── Pure URL ─────────► Scraper + SQLite FTS5 + Markdown Archive ──► AgyEnricher (flash)
-   ├── /note ────────────► Quiet Article Annotation
-   ├── Text / Media ─────► AgyRunner (per-chat lock + global RAM semaphore)
-   │                          └── runuser -u assistant -- agy --sandbox --output-format stream-json
-   │                                 ├── Workspace: /home/assistant/agy (GEMINI.md, MEMORY.md, memory/, inbox/)
-   │                                 ├── Hooks: SessionStart (time + logs) & PreToolUse (security guard)
-   │                                 └── Local MCP (127.0.0.1:8765): wechat-kb & agy-scheduler
-   ├── ProactiveScheduler ► SQLite proactive_jobs (08:30 morning-brief, 23:45 memory-distill, reminders)
-   └── Web UI & API ──────► /, /articles/<id>, /accounts, /api/capture, /mcp, /mcp/scheduler
+FastAPI service (app/main.py)
+  Channel
+    TelegramChannel -> TelegramBot -----+
+    QQChannel -------> AssistantRouter -+-> Plugin Engine (PluginManager)
+                       ^                   plugins/ + agy_assistant.plugins entry points
+    Future adapters ---+                           |
+    (Feishu, WeChat Work)                          v  when propagation continues
+                                         Built-in commands, Capture, and chat
+                                           |   |
+                                           |   +-> AgyRunner -> isolated agy CLI
+                                           |         Separate Sessions by session_key
+                                           |         Shared workspace: Memory, Daily Logs, Skills
+                                           |         MCP: wechat-kb and agy-scheduler (local HTTP)
+                                           v
+    Web UI and Capture API ------------> Shared Knowledge Base (SQLite + Markdown + Enrichment)
+
+  ProactiveScheduler -> ChannelRegistry -> target_session_key
+                                        -> Telegram fallback on primary failure only
 ```
 
-Architectural decisions are documented in [`docs/adr/`](docs/adr/) and domain terminology in [`GLOSSARY.md`](GLOSSARY.md).
+See [the multi-Channel architecture decision](docs/adr/0007-multi-channel-plugin-architecture.md), [the glossary](GLOSSARY.md), and [the contribution guide](CONTRIBUTING.md).
 
 ## Quick Start (Local Development)
 
 ```bash
 python3 -m venv .venv
-source .venv/bin/activate   # Windows: .venv\Scripts\activate
+source .venv/bin/activate   # Windows PowerShell: .\.venv\Scripts\Activate.ps1
 pip install -e ".[dev]"
 
 cp .env.example .env
@@ -58,11 +66,24 @@ cp .env.example .env
 uvicorn app.main:app --host 127.0.0.1 --port 8765
 ```
 
-Run the test suite:
+Run the quality gates from the repository root:
 
 ```bash
-pytest -v
+ruff check .
+ruff format --check .
+mypy app
+mypy --platform linux app
+mypy plugins
+pytest -v --cov=app --cov-report=term-missing
 ```
+
+### QQ Official Bot v2
+
+Create a QQ bot, enable WebSocket events, and set `QQ_BOT_APP_ID`, `QQ_BOT_APP_SECRET`, and `ALLOWED_QQ_USER_OPENIDS` in `.env`. Restart the service and send `/help` from an allowlisted direct chat. See [the QQ setup guide](docs/qq-bot-setup.md) for sandbox, group chat, link, and proactive delivery settings.
+
+### Plugins and Extensions
+
+Send `/ping` from an authorized chat to try the built-in `example_ping` Plugin. See [the Plugin and Channel developer guide](docs/plugin-dev.md) for local discovery, third-party packaging, and new Channel adapters.
 
 ## Server Deployment (Debian/Ubuntu + systemd + Caddy)
 
@@ -87,6 +108,7 @@ pytest -v
 | Command | Description |
 | --- | --- |
 | `/new` | Start a new **Session** (long-term `MEMORY.md` is preserved) |
+| `/ping` | Reply with the current Channel and local handler latency (`example_ping` Plugin) |
 | `/compact [note]` | Manually compact the active conversation context |
 | `/model [alias\|reset]` | Inspect or switch active model (`neon-med`, `neon-high`, `flash`, `reset`) |
 | `/deep <prompt>` | Force `gemini-4-neon-high` for a single turn |
@@ -100,7 +122,7 @@ pytest -v
 ## Security Model
 
 - **OS User Isolation**: `agy` runs strictly as non-root `assistant`, never as `root`.
-- **Environment Sanitization**: Host secrets are stripped before spawning `agy`; loopback `NO_PROXY=localhost,127.0.0.1,::1` keeps local MCP traffic off outbound proxies.
+- **Environment Sanitization**: Before spawning `agy`, the app strips `TELEGRAM_BOT_TOKEN`, `WEB_PASSWORD`, `SESSION_SECRET`, `MCP_BEARER_TOKEN`, `QQ_BOT_APP_ID`, `QQ_BOT_APP_SECRET`, and variables matching `*_BOT_SECRET` or `*_APP_SECRET` (case-insensitive). Loopback `NO_PROXY=localhost,127.0.0.1,::1` keeps local MCP traffic off outbound proxies.
 - **Defense in Depth**: Combines `agy --sandbox`, `~/.gemini/antigravity-cli/settings.json` allow/deny rules (`0600`), and a deterministic `PreToolUse` hook blocking secret files, privilege escalation, network exfiltration commands, and hook self-modification.
 - **Public / Private Separation**: `private_overlay/`, `.env*`, `data/`, and exported JSON files are permanently gitignored.
 
