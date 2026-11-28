@@ -14,6 +14,9 @@ from app.channels import (
     QQSendError,
     QQTokenManager,
 )
+from app.channels.qq import QQGatewayStatus
+from app.channels.qq import gateway as qq_gateway_module
+from app.channels.qq.sender import QQShareLink
 
 API = "https://api.sgroup.qq.com"
 WSS = "wss://gateway.example"
@@ -603,9 +606,11 @@ async def test_gateway_sender_and_token_manager_close_owned_clients(monkeypatch)
         return httpx.Response(204)
 
     clients = []
+    client_kwargs = []
     async_client = httpx.AsyncClient
 
     def client_factory(**kwargs):
+        client_kwargs.append(kwargs)
         client = async_client(transport=httpx.MockTransport(respond), **kwargs)
         clients.append(client)
         return client
@@ -635,6 +640,7 @@ async def test_gateway_sender_and_token_manager_close_owned_clients(monkeypatch)
         assert (await ws.sent())["op"] == 2
         assert await sender.send_proactive_c2c("person", "hello")
         assert len(clients) == 3
+        assert all(kwargs.get("trust_env") is False for kwargs in client_kwargs)
         assert all(not client.is_closed for client in clients)
     finally:
         await gateway.stop()
@@ -642,3 +648,283 @@ async def test_gateway_sender_and_token_manager_close_owned_clients(monkeypatch)
         await tokens.aclose()
     assert ws.closed.is_set()
     assert all(client.is_closed for client in clients)
+
+
+def test_gateway_default_connect_disables_proxy(monkeypatch):
+    captured = {}
+
+    def fake_connect(url, **kwargs):
+        captured["url"] = url
+        captured["kwargs"] = kwargs
+        return "sentinel"
+
+    monkeypatch.setattr(qq_gateway_module, "connect", fake_connect)
+    assert qq_gateway_module._connect(WSS) == "sentinel"
+    assert captured["url"] == WSS
+    assert captured["kwargs"]["proxy"] is None
+    assert captured["kwargs"]["logger"] is qq_gateway_module._wire_logger
+
+
+@pytest.mark.parametrize(
+    "status, code, expect_ip_hint",
+    [
+        (200, 100001, False),
+        (200, 100007, False),
+        (200, 100016, False),
+        (200, 10004, False),
+        (200, 11298, True),
+        (200, 40023002, True),
+        (200, 99999, False),
+        (403, 11298, True),
+    ],
+)
+async def test_auth_json_error_codes_report_sanitized_hints(status, code, expect_ip_hint, caplog):
+    caplog.set_level("DEBUG")
+
+    def respond(request):
+        return httpx.Response(status, json={"code": code, "message": f"failed {SECRET} {TOKEN}"})
+
+    async with http_client(respond) as client:
+        tokens = QQTokenManager("app", SECRET, http_client=client)
+        with pytest.raises(QQAuthError) as failure:
+            await tokens.get_token()
+    message = str(failure.value)
+    assert str(code) in message
+    if expect_ip_hint:
+        assert "IP allowlist" in message
+    assert SECRET not in message + caplog.text
+    assert TOKEN not in message + caplog.text
+
+
+async def test_sender_generate_url_link_primary_and_callback_limit(monkeypatch):
+    seen = []
+    client_kwargs = []
+    async_client = httpx.AsyncClient
+    token_calls = 0
+
+    def respond(request):
+        nonlocal token_calls
+        if request.url.host == "bots.qq.com":
+            token_calls += 1
+            return httpx.Response(
+                200, json={"access_token": f"{TOKEN}-{token_calls}", "expires_in": 7200}
+            )
+        seen.append(
+            (
+                request.method,
+                request.url.path,
+                request.headers["Authorization"],
+                json.loads(request.content) if request.content else None,
+            )
+        )
+        if len(seen) == 1:
+            return httpx.Response(401)
+        if len(seen) == 2:
+            return httpx.Response(
+                200,
+                json={"data": {"url": "https://qun.qq.com/qunpro/robot/qunshare?k=primary"}},
+            )
+        return httpx.Response(200, json={"url": "https://qun.qq.com/qunpro/robot/qunshare?k=top"})
+
+    def client_factory(**kwargs):
+        client_kwargs.append(kwargs)
+        return async_client(transport=httpx.MockTransport(respond), **kwargs)
+
+    monkeypatch.setattr(httpx, "AsyncClient", client_factory)
+    tokens = QQTokenManager("app", SECRET)
+    sender = QQMessageSender(token_manager=tokens, api_base_url=API)
+    try:
+        long_cb = "A" * 40
+        url1 = await sender.generate_url_link(callback_data=long_cb)
+        url2 = await sender.generate_url_link()
+    finally:
+        await sender.aclose()
+        await tokens.aclose()
+
+    assert url1 == QQShareLink(
+        "https://qun.qq.com/qunpro/robot/qunshare?k=primary", has_callback=True
+    )
+    assert url2 == QQShareLink("https://qun.qq.com/qunpro/robot/qunshare?k=top")
+    assert seen[0] == (
+        "POST",
+        "/v2/generate_url_link",
+        f"QQBot {TOKEN}-1",
+        {"callback_data": "A" * 32},
+    )
+    assert seen[1] == (
+        "POST",
+        "/v2/generate_url_link",
+        f"QQBot {TOKEN}-2",
+        {"callback_data": "A" * 32},
+    )
+    assert seen[2] == ("POST", "/v2/generate_url_link", f"QQBot {TOKEN}-2", {})
+    assert all(kwargs.get("trust_env") is False for kwargs in client_kwargs)
+
+
+async def test_sender_generate_url_link_falls_back_to_users_me_and_errors_cleanly(caplog):
+    mode = "fallback"
+
+    def respond(request):
+        if request.url.host == "bots.qq.com":
+            return httpx.Response(200, json={"access_token": TOKEN, "expires_in": 7200})
+        if request.url.path == "/v2/generate_url_link":
+            return httpx.Response(404, json={"code": 404, "message": SECRET})
+        if request.url.path == "/users/@me":
+            if mode == "fallback":
+                return httpx.Response(
+                    200, json={"id": "bot-1", "share_url": "https://qun.qq.com/share/bot-1"}
+                )
+            return httpx.Response(500, json={"error": f"{SECRET} {TOKEN}"})
+        raise AssertionError(f"unexpected path {request.url.path}")
+
+    async with http_client(respond) as client:
+        sender = QQMessageSender(
+            token_manager=QQTokenManager("app", SECRET, http_client=client),
+            api_base_url=API,
+            http_client=client,
+        )
+        assert await sender.generate_url_link("CODE12") == QQShareLink(
+            "https://qun.qq.com/share/bot-1"
+        )
+        mode = "fail"
+        with pytest.raises(RuntimeError, match="share URL") as failure:
+            await sender.generate_url_link("CODE12")
+    assert SECRET not in str(failure.value) + caplog.text
+    assert TOKEN not in str(failure.value) + caplog.text
+
+
+async def test_gateway_status_transitions_and_redacted_lifecycle_logs(gateway_harness, caplog):
+    caplog.set_level("INFO")
+    harness, events, *_ = gateway_harness
+    ws = await harness.connection()
+    assert harness.gateway.status().state == "connecting"
+    assert harness.gateway.status().sandbox is False
+    assert (await ws.sent())["op"] == 2
+
+    ws.feed(0, t="READY", s=1, d={"session_id": "sess-1"})
+    assert await asyncio.wait_for(events.get(), 2) == ("READY", {"session_id": "sess-1"})
+    st = harness.gateway.status()
+    assert isinstance(st, QQGatewayStatus)
+    assert st.state == "connected"
+    assert st.connected_at is not None
+    assert st.last_event_at is not None
+    assert st.session_id_present is True
+    assert st.last_error is None
+    assert "QQ gateway READY" in caplog.text
+
+    ws.feed(7)
+    resumed = await harness.connection()
+    assert "Op 7 Reconnect" in caplog.text
+    assert harness.gateway.status().state == "reconnecting"
+    assert harness.gateway.status().reconnect_count == 1
+    assert (await resumed.sent())["op"] == 6
+    resumed.feed(0, t="RESUMED", s=2, d={})
+    assert await asyncio.wait_for(events.get(), 2) == ("RESUMED", {})
+    assert harness.gateway.status().state == "connected"
+    assert "QQ gateway RESUMED" in caplog.text
+
+    resumed.feed(9, d=False)
+    await harness.advance_backoff()
+    reconn = await harness.connection()
+    assert "Op 9 Invalid Session" in caplog.text
+    assert harness.gateway.status().session_id_present is False
+    assert (await reconn.sent())["op"] == 2
+
+    reconn.inbound.put_nowait(ConnectionClosedError(Close(4006, ""), None))
+    await harness.advance_backoff()
+    st_after_4006 = harness.gateway.status()
+    assert st_after_4006.last_close_code == 4006
+    assert st_after_4006.last_disconnect_at is not None
+    assert "4006" in caplog.text
+
+    await harness.gateway.stop()
+    stopped = harness.gateway.status()
+    assert stopped.state == "stopped"
+    assert stopped.session_id_present is False
+    assert SECRET not in caplog.text and TOKEN not in caplog.text
+
+
+async def test_gateway_terminal_close_sets_error_status_until_stop(gateway_harness):
+    harness, *_ = gateway_harness
+    ws = await harness.connection()
+    assert (await ws.sent())["op"] == 2
+    ws.inbound.put_nowait(ConnectionClosedError(Close(4914, ""), None))
+    await asyncio.wait_for(asyncio.shield(harness.gateway._task), 2)
+    st = harness.gateway.status()
+    assert st.state == "error"
+    assert st.last_close_code == 4914
+    assert st.last_error is not None and "4914" in st.last_error
+    await harness.gateway.stop()
+    assert harness.gateway.status().state == "stopped"
+
+
+async def test_gateway_repeated_discovery_failure_ip_allowlist_and_recovery(caplog):
+    caplog.set_level("WARNING")
+    attempts = 0
+    dispatches = asyncio.Queue()
+
+    def respond(request):
+        nonlocal attempts
+        if request.url.host == "bots.qq.com":
+            return httpx.Response(200, json={"access_token": TOKEN, "expires_in": 7200})
+        attempts += 1
+        if attempts == 2:
+            return httpx.Response(200, json={"url": "wss://[invalid"})
+        if attempts <= 3:
+            return httpx.Response(403, json={"code": 11298, "message": f"ip denied {SECRET}"})
+        return httpx.Response(200, json={"url": WSS})
+
+    async def dispatch(event, payload):
+        await dispatches.put((event, payload))
+
+    async with http_client(respond) as client:
+        harness = GatewayHarness(client, dispatch)
+        assert harness.gateway.status().state == "stopped"
+        await harness.gateway.start()
+        try:
+            await harness.advance_backoff()
+            st1 = harness.gateway.status()
+            assert st1.state == "reconnecting"
+            assert st1.last_error is not None
+            assert "11298" in st1.last_error and "IP allowlist" in st1.last_error
+
+            await harness.advance_backoff()
+            st2 = harness.gateway.status()
+            assert st2.state == "reconnecting"
+            assert st2.last_error == "QQ gateway discovery returned an invalid WSS URL"
+
+            await harness.advance_backoff()
+            st3 = harness.gateway.status()
+            assert st3.state == "error"
+            assert st3.reconnect_count == 3
+
+            ws = await harness.connection()
+            assert (await ws.sent())["op"] == 2
+            ws.feed(0, t="READY", s=1, d={"session_id": "recovered"})
+            assert await asyncio.wait_for(dispatches.get(), 2) == (
+                "READY",
+                {"session_id": "recovered"},
+            )
+            recovered = harness.gateway.status()
+            assert recovered.state == "connected"
+            assert recovered.last_error is None
+            assert recovered.session_id_present is True
+        finally:
+            await harness.gateway.stop()
+
+    assert "11298" in caplog.text
+    assert SECRET not in caplog.text and TOKEN not in caplog.text
+
+
+def test_gateway_status_infers_sandbox_from_url():
+    async def dispatch(event, payload):
+        pass
+
+    tokens = QQTokenManager("app", SECRET)
+    sandbox_gw = QQGatewayClient(
+        token_manager=tokens,
+        api_base_url="https://sandbox.api.sgroup.qq.com",
+        intents=0,
+        on_dispatch=dispatch,
+    )
+    assert sandbox_gw.status().sandbox is True

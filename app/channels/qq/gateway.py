@@ -10,13 +10,15 @@ import random
 import sys
 from collections.abc import Awaitable, Callable
 from contextlib import AbstractAsyncContextManager
+from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any, Protocol
 from urllib.parse import urlsplit
 
 import httpx
 from websockets.asyncio.client import connect
 
-from .auth import QQTokenManager
+from .auth import QQAuthError, QQTokenManager
 
 logger = logging.getLogger(__name__)
 
@@ -24,9 +26,43 @@ logger = logging.getLogger(__name__)
 _wire_logger = logging.Logger("qq.gateway.wire")
 _wire_logger.addHandler(logging.NullHandler())
 
+_IP_ALLOWLIST_ERROR_CODES = frozenset({11298, 40023002})
+
+
+def _utc_now() -> str:
+    return datetime.now(UTC).isoformat()
+
+
+def _extract_error_code(data: object) -> int | None:
+    if not isinstance(data, dict):
+        return None
+    code = data.get("code")
+    if type(code) is int and code != 0:
+        return code
+    return None
+
+
+def _format_discovery_error_code(code: int) -> str:
+    if code in _IP_ALLOWLIST_ERROR_CODES:
+        return f"code {code}: server egress IP is not in QQ IP allowlist"
+    return f"code {code}"
+
 
 class QQGatewayError(RuntimeError):
     """QQ gateway discovery or protocol handling failed."""
+
+
+@dataclass(frozen=True, slots=True)
+class QQGatewayStatus:
+    state: str  # "stopped" | "connecting" | "connected" | "reconnecting" | "error"
+    connected_at: str | None = None
+    last_event_at: str | None = None
+    last_disconnect_at: str | None = None
+    last_close_code: int | None = None
+    last_error: str | None = None
+    reconnect_count: int = 0
+    session_id_present: bool = False
+    sandbox: bool = False
 
 
 class _WebSocket(Protocol):
@@ -39,7 +75,7 @@ WebSocketConnector = Callable[[str], AbstractAsyncContextManager[_WebSocket]]
 
 
 def _connect(url: str) -> AbstractAsyncContextManager[_WebSocket]:
-    return connect(url, logger=_wire_logger)
+    return connect(url, logger=_wire_logger, proxy=None)
 
 
 class QQGatewayClient:
@@ -60,6 +96,8 @@ class QQGatewayClient:
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         rng: Callable[[], float] = random.random,
         shard: tuple[int, int] = (0, 1),
+        sandbox: bool | None = None,
+        discovery_error_threshold: int = 3,
     ) -> None:
         self._tokens = token_manager
         self._gateway_url = f"{api_base_url.rstrip('/')}/gateway"
@@ -77,6 +115,8 @@ class QQGatewayClient:
         self._sleep = sleep
         self._rng = rng
         self._shard = shard
+        self._sandbox = ("sandbox." in api_base_url.lower()) if sandbox is None else sandbox
+        self._discovery_error_threshold = max(1, discovery_error_threshold)
         self._lifecycle_lock = asyncio.Lock()
         self._stopping = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
@@ -87,6 +127,27 @@ class QQGatewayClient:
         self._last_seq: int | None = None
         self._awaiting_ack = False
         self._missed_acks = 0
+        self._state = "stopped"
+        self._connected_at: str | None = None
+        self._last_event_at: str | None = None
+        self._last_disconnect_at: str | None = None
+        self._last_close_code: int | None = None
+        self._last_error: str | None = None
+        self._reconnect_count = 0
+        self._consecutive_discovery_failures = 0
+
+    def status(self) -> QQGatewayStatus:
+        return QQGatewayStatus(
+            state=self._state,
+            connected_at=self._connected_at,
+            last_event_at=self._last_event_at,
+            last_disconnect_at=self._last_disconnect_at,
+            last_close_code=self._last_close_code,
+            last_error=self._last_error,
+            reconnect_count=self._reconnect_count,
+            session_id_present=bool(self._session_id),
+            sandbox=self._sandbox,
+        )
 
     async def start(self) -> None:
         async with self._lifecycle_lock:
@@ -94,6 +155,12 @@ class QQGatewayClient:
                 return
             self._stopping.clear()
             self._backoff = self._initial_backoff
+            self._state = "connecting"
+            self._connected_at = None
+            self._last_close_code = None
+            self._last_error = None
+            self._reconnect_count = 0
+            self._consecutive_discovery_failures = 0
             self._task = asyncio.create_task(self._run(), name="qq-gateway")
 
     async def stop(self) -> None:
@@ -108,6 +175,7 @@ class QQGatewayClient:
             self._task = None
             self._session_id = None
             self._last_seq = None
+            self._state = "stopped"
             if self._owns_http and self._http is not None:
                 await self._http.aclose()
                 self._http = None
@@ -115,7 +183,7 @@ class QQGatewayClient:
     async def _discover(self) -> str:
         try:
             if self._http is None:
-                self._http = httpx.AsyncClient(timeout=15.0)
+                self._http = httpx.AsyncClient(timeout=15.0, trust_env=False)
             authorization = await self._tokens.authorization_header()
             response = await self._http.get(
                 self._gateway_url, headers={"Authorization": authorization}
@@ -126,18 +194,40 @@ class QQGatewayClient:
                 response = await self._http.get(
                     self._gateway_url, headers={"Authorization": authorization}
                 )
+        except QQAuthError as error:
+            raise QQGatewayError(f"QQ gateway authentication failed: {error}") from None
         except Exception:
             raise QQGatewayError("QQ gateway discovery request failed") from None
         if not response.is_success:
+            error_code: int | None = None
+            try:
+                error_code = _extract_error_code(response.json())
+            except (ValueError, TypeError, RecursionError):
+                error_code = None
+            if error_code is not None:
+                raise QQGatewayError(
+                    f"QQ gateway discovery returned HTTP {response.status_code} "
+                    f"({_format_discovery_error_code(error_code)})"
+                )
             raise QQGatewayError(f"QQ gateway discovery returned HTTP {response.status_code}")
         try:
-            url = response.json()["url"]
+            body = response.json()
+        except (TypeError, ValueError, RecursionError):
+            raise QQGatewayError("QQ gateway discovery returned an invalid WSS URL") from None
+        error_code = _extract_error_code(body)
+        if error_code is not None:
+            raise QQGatewayError(
+                f"QQ gateway discovery returned error ({_format_discovery_error_code(error_code)})"
+            )
+        if isinstance(body, dict):
+            url = body.get("url")
             if isinstance(url, str):
-                parsed = urlsplit(url)
-                if parsed.scheme == "wss" and parsed.hostname and parsed.username is None:
-                    return url
-        except (KeyError, TypeError, ValueError, RecursionError):
-            pass
+                try:
+                    parsed = urlsplit(url)
+                    if parsed.scheme == "wss" and parsed.hostname and parsed.username is None:
+                        return url
+                except ValueError:
+                    pass
         raise QQGatewayError("QQ gateway discovery returned an invalid WSS URL")
 
     async def _run(self) -> None:
@@ -145,29 +235,59 @@ class QQGatewayClient:
             try:
                 url = await self._discover()
             except QQGatewayError as error:
-                logger.warning("%s", error)
+                self._last_error = str(error)
+                self._last_disconnect_at = _utc_now()
+                self._consecutive_discovery_failures += 1
+                if self._consecutive_discovery_failures >= self._discovery_error_threshold:
+                    self._state = "error"
+                else:
+                    self._state = "reconnecting"
+                self._reconnect_count += 1
+                logger.warning("QQ gateway discovery failed: %s", error)
             else:
+                self._consecutive_discovery_failures = 0
                 ws: _WebSocket | None = None
                 close_code = None
                 reconnect_immediately = False
+                interrupted = False
                 try:
                     async with self._ws_connect(url) as socket:
                         ws = socket
                         reconnect_immediately = await self._run_connection(ws)
                 except Exception as exc:
+                    interrupted = True
                     close_code = getattr(getattr(exc, "rcvd", None), "code", None) or getattr(
                         exc, "code", None
                     )
-                    logger.warning("QQ gateway connection interrupted")
+                    if not isinstance(close_code, int):
+                        logger.warning("QQ gateway connection interrupted")
                 close_code = close_code or getattr(ws, "close_code", None)
+                if self._stopping.is_set():
+                    break
+                self._last_disconnect_at = _utc_now()
                 if isinstance(close_code, int):
+                    self._last_close_code = close_code
                     if close_code in (4914, 4915):
                         logger.error("QQ gateway closed with terminal code %d", close_code)
+                        self._state = "error"
+                        self._last_error = f"QQ gateway closed with terminal code {close_code}"
                         self._stopping.set()
                         break
                     if close_code in (4006, 4007) or 4900 <= close_code <= 4913:
+                        logger.warning(
+                            "QQ gateway disconnected with close code %d (session invalidated)",
+                            close_code,
+                        )
+                        self._last_error = f"QQ gateway disconnected with close code {close_code}"
                         self._session_id = None
                         self._last_seq = None
+                    else:
+                        logger.warning("QQ gateway disconnected with close code %d", close_code)
+                        self._last_error = f"QQ gateway disconnected with close code {close_code}"
+                elif interrupted and self._last_error is None:
+                    self._last_error = "QQ gateway connection interrupted"
+                self._state = "reconnecting"
+                self._reconnect_count += 1
                 if reconnect_immediately:
                     continue  # Op 7 requests an immediate reconnect.
             if not self._stopping.is_set():
@@ -189,6 +309,7 @@ class QQGatewayClient:
                             ws.recv(), timeout=hello_deadline - clock()
                         )
                     except TimeoutError:
+                        self._last_error = "QQ gateway timed out waiting for Hello"
                         logger.warning("QQ gateway timed out waiting for Hello")
                         return False
                 else:
@@ -206,9 +327,15 @@ class QQGatewayClient:
                     self._awaiting_ack = False
                     self._missed_acks = 0
                 elif op == 7:
+                    logger.info("QQ gateway received Op 7 Reconnect")
                     return True
                 elif op == 9:
-                    if not data:
+                    resumable = bool(data)
+                    logger.warning(
+                        "QQ gateway received Op 9 Invalid Session (resumable=%s)", resumable
+                    )
+                    self._last_error = f"QQ gateway invalid session (resumable={resumable})"
+                    if not resumable:
                         self._session_id = None
                         self._last_seq = None
                     return False
@@ -261,6 +388,8 @@ class QQGatewayClient:
             )
 
     def _dispatch(self, frame: dict[str, Any]) -> None:
+        now = _utc_now()
+        self._last_event_at = now
         seq = frame.get("s")
         if isinstance(seq, int):
             self._last_seq = seq
@@ -272,8 +401,26 @@ class QQGatewayClient:
             if isinstance(session_id, str) and session_id:
                 self._session_id = session_id
             self._backoff = self._initial_backoff
+            self._state = "connected"
+            self._connected_at = now
+            self._last_error = None
+            self._consecutive_discovery_failures = 0
+            logger.info(
+                "QQ gateway READY (session_id_present=%s, sandbox=%s)",
+                bool(self._session_id),
+                self._sandbox,
+            )
         elif event == "RESUMED":
             self._backoff = self._initial_backoff
+            self._state = "connected"
+            self._connected_at = now
+            self._last_error = None
+            self._consecutive_discovery_failures = 0
+            logger.info(
+                "QQ gateway RESUMED (seq=%s, sandbox=%s)",
+                self._last_seq,
+                self._sandbox,
+            )
         if isinstance(event, str):
             task = asyncio.create_task(self._deliver(event, payload), name="qq-dispatch")
             self._dispatch_tasks.add(task)
@@ -299,6 +446,7 @@ class QQGatewayClient:
                 if self._awaiting_ack:
                     self._missed_acks += 1
                     if self._missed_acks >= self._max_missed_acks:
+                        self._last_error = "QQ gateway heartbeat ACKs missing"
                         logger.warning("QQ gateway heartbeat ACKs missing, closing connection")
                         break
                 await self._send_heartbeat(ws)

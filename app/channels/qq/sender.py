@@ -6,8 +6,9 @@ import logging
 import time
 from collections import OrderedDict
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 import httpx
 
@@ -17,8 +18,26 @@ from .auth import QQAuthError, QQTokenManager
 logger = logging.getLogger(__name__)
 
 
+def _valid_http_url(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    url = value.strip()
+    if not url:
+        return None
+    parsed = urlsplit(url)
+    if parsed.scheme in ("http", "https") and parsed.hostname:
+        return url
+    return None
+
+
 class QQSendError(RuntimeError):
     """QQ did not accept a message."""
+
+
+@dataclass(frozen=True)
+class QQShareLink:
+    url: str
+    has_callback: bool = False
 
 
 class QQMessageSender:
@@ -59,6 +78,11 @@ class QQMessageSender:
             self._sequences.popitem(last=False)
         return seq
 
+    def _ensure_http(self) -> httpx.AsyncClient:
+        if self._http is None:
+            self._http = httpx.AsyncClient(trust_env=False)
+        return self._http
+
     async def _post(
         self, scope: str, openid: str, payload: dict[str, Any]
     ) -> dict[str, object] | None:
@@ -66,16 +90,15 @@ class QQMessageSender:
             raise QQSendError("Invalid QQ message destination")
         try:
             url = f"{self._api_base_url}/v2/{scope}/{quote(openid, safe='')}/messages"
-            if self._http is None:
-                self._http = httpx.AsyncClient()
+            client = self._ensure_http()
             authorization = await self._tokens.authorization_header()
-            response = await self._http.post(
+            response = await client.post(
                 url, headers={"Authorization": authorization}, json=payload, timeout=self._timeout
             )
             if response.status_code == 401:
                 self._tokens.invalidate(authorization)
                 authorization = await self._tokens.authorization_header()
-                response = await self._http.post(
+                response = await client.post(
                     url,
                     headers={"Authorization": authorization},
                     json=payload,
@@ -97,6 +120,77 @@ class QQMessageSender:
         if type(code) is int and code != 0:
             raise QQSendError(f"QQ message request returned error code {code}")
         return body
+
+    async def generate_url_link(self, callback_data: str | None = None) -> QQShareLink:
+        """Generate a bot C2C share URL via /v2/generate_url_link, falling back to /users/@me."""
+        payload: dict[str, Any] = {}
+        if callback_data is not None:
+            cleaned = callback_data.strip()
+            if cleaned:
+                payload["callback_data"] = cleaned[:32]
+
+        client = self._ensure_http()
+        link_url = f"{self._api_base_url}/v2/generate_url_link"
+        try:
+            authorization = await self._tokens.authorization_header()
+            response = await client.post(
+                link_url,
+                headers={"Authorization": authorization},
+                json=payload,
+                timeout=self._timeout,
+            )
+            if response.status_code == 401:
+                self._tokens.invalidate(authorization)
+                authorization = await self._tokens.authorization_header()
+                response = await client.post(
+                    link_url,
+                    headers={"Authorization": authorization},
+                    json=payload,
+                    timeout=self._timeout,
+                )
+            if response.is_success:
+                body = response.json()
+                if isinstance(body, dict):
+                    code = body.get("code")
+                    if not (type(code) is int and code != 0):
+                        data = body.get("data")
+                        url = _valid_http_url(data.get("url")) if isinstance(data, dict) else None
+                        url = url or _valid_http_url(body.get("url"))
+                        if url is not None:
+                            return QQShareLink(url, has_callback="callback_data" in payload)
+        except Exception:
+            logger.warning("QQ generate_url_link failed, falling back to /users/@me")
+
+        me_url = f"{self._api_base_url}/users/@me"
+        try:
+            authorization = await self._tokens.authorization_header()
+            response = await client.get(
+                me_url,
+                headers={"Authorization": authorization},
+                timeout=self._timeout,
+            )
+            if response.status_code == 401:
+                self._tokens.invalidate(authorization)
+                authorization = await self._tokens.authorization_header()
+                response = await client.get(
+                    me_url,
+                    headers={"Authorization": authorization},
+                    timeout=self._timeout,
+                )
+            if response.is_success:
+                body = response.json()
+                if isinstance(body, dict):
+                    code = body.get("code")
+                    if not (type(code) is int and code != 0):
+                        url = _valid_http_url(body.get("share_url"))
+                        if url is None and isinstance(body.get("data"), dict):
+                            url = _valid_http_url(body["data"].get("share_url"))
+                        if url is not None:
+                            return QQShareLink(url)
+        except Exception:
+            pass
+
+        raise QQSendError("Unable to obtain QQ bot share URL")
 
     async def _send_message(
         self,

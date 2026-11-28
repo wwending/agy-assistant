@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import re
 import time
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any
 
@@ -25,8 +26,8 @@ from ..base import (
 )
 from ..router import extract_urls
 from .auth import QQTokenManager
-from .gateway import QQGatewayClient, WebSocketConnector
-from .sender import QQMessageSender
+from .gateway import QQGatewayClient, QQGatewayStatus, WebSocketConnector
+from .sender import QQMessageSender, QQShareLink
 
 if TYPE_CHECKING:
     import httpx
@@ -42,6 +43,10 @@ _TARGET = re.compile(r"[^\s:/\\?#%\x00-\x1f\x7f]+")
 
 def _identifier(value: object) -> str:
     return str(value).strip() if type(value) in (str, int) else ""
+
+
+def _redact_openid(openid: str) -> str:
+    return hashlib.sha256(openid.encode()).hexdigest()[:12] if openid else "<empty>"
 
 
 def _destination(session_key: str) -> tuple[str, str]:
@@ -94,6 +99,10 @@ class QQChannel(Channel):
         dedup_ttl_seconds: float = 300.0,
         dedup_max_entries: int = 2048,
         clock: Callable[[], float] = time.monotonic,
+        pairing_code_handler: Callable[[str, str], Awaitable[bool]] | None = None,
+        friend_add_handler: Callable[[str, str | None], Awaitable[bool]] | None = None,
+        blocked_attempt_handler: Callable[[str, str], None] | None = None,
+        allowlist_provider: Callable[[], tuple[set[str], set[str], bool]] | None = None,
     ) -> None:
         if dedup_ttl_seconds <= 0 or dedup_max_entries <= 0:
             raise ValueError("QQ message deduplication TTL and size must be positive")
@@ -102,6 +111,10 @@ class QQChannel(Channel):
         self._dedup_ttl = dedup_ttl_seconds
         self._dedup_max_entries = dedup_max_entries
         self._clock = clock
+        self._pairing_code_handler = pairing_code_handler
+        self._friend_add_handler = friend_add_handler
+        self._blocked_attempt_handler = blocked_attempt_handler
+        self._allowlist_provider = allowlist_provider
         self._seen_message_ids: OrderedDict[str, float] = OrderedDict()
         self._active_reply: ContextVar[tuple[str, str | None] | None] = ContextVar(
             "qq_active_reply", default=None
@@ -125,6 +138,22 @@ class QQChannel(Channel):
             on_dispatch=self.handle_gateway_event,
             http_client=http_client,
             ws_connect=ws_connect,
+            sandbox=settings.qq_bot_sandbox,
+        )
+
+    def status(self) -> QQGatewayStatus:
+        return self._gateway.status()
+
+    async def generate_share_url(self, callback_data: str | None = None) -> QQShareLink:
+        return await self._sender.generate_url_link(callback_data=callback_data)
+
+    def _resolve_allowlist(self) -> tuple[set[str], set[str], bool]:
+        if self._allowlist_provider is not None:
+            return self._allowlist_provider()
+        return (
+            self._settings.allowed_qq_users,
+            self._settings.allowed_qq_groups,
+            self._settings.qq_allow_group_chat,
         )
 
     @property
@@ -166,17 +195,51 @@ class QQChannel(Channel):
         return duplicate
 
     async def handle_gateway_event(self, event_type: str, payload: dict[str, Any]) -> None:
-        if event_type == "GROUP_AT_MESSAGE_CREATE" and not self._settings.qq_allow_group_chat:
+        if event_type == "FRIEND_ADD":
+            openid = str(payload.get("openid") or "").strip()
+            scene_param = payload.get("scene_param")
+            if openid and self._friend_add_handler is not None:
+                paired = await self._friend_add_handler(
+                    openid, str(scene_param) if scene_param is not None else None
+                )
+                if paired:
+                    logger.info("QQ user paired via FRIEND_ADD (user_openid=%s)", openid)
             return
+
+        users, allowed_groups, allow_group_chat = self._resolve_allowlist()
         author = payload.get("author")
         if not isinstance(author, dict):
             author = {}
-        text = str(payload.get("content") or "").strip()
-        users = self._settings.allowed_qq_users
+        raw_text = str(payload.get("content") or "")
+        text = raw_text.strip()
+        message_id = _identifier(payload.get("id"))
         chat_type: ChatType
         if event_type == "C2C_MESSAGE_CREATE":
             sender_id = _identifier(author.get("user_openid")) or _identifier(author.get("id"))
             if not sender_id or sender_id not in users:
+                if sender_id and self._pairing_code_handler is not None:
+                    paired = await self._pairing_code_handler(sender_id, raw_text)
+                    if paired:
+                        if message_id:
+                            self._is_duplicate(message_id)
+                        logger.info(
+                            "QQ user paired via C2C pairing code (user_openid=%s)", sender_id
+                        )
+                        try:
+                            await self._sender.send_c2c_message(
+                                sender_id,
+                                "配对成功！你现在可以直接向助手发消息了。",
+                                msg_id=message_id or None,
+                                msg_seq=1,
+                            )
+                        except Exception:
+                            logger.warning(
+                                "QQ pairing confirmation send failed (user_openid=%s)",
+                                sender_id,
+                            )
+                        return
+                if sender_id and self._blocked_attempt_handler is not None:
+                    self._blocked_attempt_handler("c2c", sender_id)
                 logger.warning(
                     "QQ C2C message ignored: sender not in ALLOWED_QQ_USER_OPENIDS (user_openid=%s)",
                     sender_id or "<empty>",
@@ -185,17 +248,39 @@ class QQChannel(Channel):
             scope, chat_id, chat_type = "c2c", sender_id, "private"
         elif event_type == "GROUP_AT_MESSAGE_CREATE":
             group_id = _identifier(payload.get("group_openid") or payload.get("group_id"))
-            if not group_id or group_id not in self._settings.allowed_qq_groups:
+            if not allow_group_chat:
+                if group_id and self._blocked_attempt_handler is not None:
+                    self._blocked_attempt_handler("group", group_id)
+                logger.warning(
+                    "QQ group message ignored: group chat disabled (group_openid=%s)",
+                    _redact_openid(group_id),
+                )
+                return
+            if not group_id or group_id not in allowed_groups:
+                if group_id and self._blocked_attempt_handler is not None:
+                    self._blocked_attempt_handler("group", group_id)
+                logger.warning(
+                    "QQ group message ignored: group not in allowlist (group_openid=%s)",
+                    _redact_openid(group_id),
+                )
                 return
             sender_id = _identifier(author.get("member_openid")) or _identifier(author.get("id"))
-            if users and sender_id not in users:
+            allowed_group_members = self._settings.allowed_qq_users
+            if allowed_group_members and sender_id not in allowed_group_members:
+                if self._blocked_attempt_handler is not None:
+                    self._blocked_attempt_handler("group", group_id)
+                logger.warning(
+                    "QQ group message ignored: member not in allowlist "
+                    "(group_openid=%s, member_openid=%s)",
+                    _redact_openid(group_id),
+                    _redact_openid(sender_id),
+                )
                 return
             scope, chat_id, chat_type = "group", group_id, "group"
             text = _LEADING_MENTION.sub("", text, count=1)
         else:
             return
 
-        message_id = _identifier(payload.get("id"))
         if message_id and self._is_duplicate(message_id):
             return
         inbound = InboundMessage(
@@ -247,12 +332,11 @@ class QQChannel(Channel):
             scope, openid = _destination(session_key)
         except (TypeError, ValueError):
             return False
+        allowed_users, allowed_groups, allow_group_chat = self._resolve_allowlist()
         if scope == "c2c":
-            allowed = openid in self._settings.allowed_qq_users
+            allowed = openid in allowed_users
         else:
-            allowed = (
-                self._settings.qq_allow_group_chat and openid in self._settings.allowed_qq_groups
-            )
+            allowed = allow_group_chat and openid in allowed_groups
         if not allowed:
             logger.warning("QQ proactive delivery denied by %s allowlist settings", scope)
             return False

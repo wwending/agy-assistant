@@ -1,0 +1,619 @@
+{% extends "base.html" %}
+{% block title %}QQ 通道设置 · 微信文章知识库{% endblock %}
+
+{% block content %}
+<div class="settings-header">
+  <div>
+    <h1 class="settings-title">QQ 官方机器人通道</h1>
+    <p class="settings-subtitle">支持腾讯官方扫码一键绑定、手工凭证兜底、C2C 双轨配对与热重载，所有 QQ 流量自动直连绕过宿主机代理。</p>
+  </div>
+  <a href="/settings" style="font-size:14px;">← 返回系统设置</a>
+</div>
+
+{% if notice_text %}
+<div class="alert alert-info">{{ notice_text }}</div>
+{% endif %}
+
+{% if error_text %}
+<div class="alert alert-error">{{ error_text }}</div>
+{% endif %}
+
+{% if qq_status.config.secret_decryption_error %}
+<div class="alert alert-warning" role="alert">
+  <strong>检测到已保存的 AppSecret 无法解密</strong>：可能是 <code>SESSION_SECRET</code> 已轮换或密文损坏。
+  请在下方重新扫码绑定，或手工重新输入 <code>AppSecret</code> 保存即可恢复连接。
+</div>
+{% endif %}
+
+<div class="settings-stack" id="qq-settings-root" data-csrf="{{ csrf_token }}">
+  <!-- 1. Live Gateway Status Card -->
+  <section class="panel settings-card" aria-labelledby="qq-status-heading">
+    <div class="panel-header">
+      <h2 class="panel-title" id="qq-status-heading">实时网关状态</h2>
+      <span id="qq-gw-badge" class="status-badge {{ qq_state_class }}">{{ qq_state_label }}</span>
+    </div>
+
+    <dl class="overview-grid">
+      <div class="overview-item">
+        <dt class="overview-label">配置来源</dt>
+        <dd class="overview-value" id="qq-config-source">
+          {% if qq_status.config.source == 'sqlite' %}
+          <span class="status-badge status-enriched">SQLite 运行时配置</span>
+          {% else %}
+          <span class="status-badge status-pending">.env 初始配置</span>
+          {% endif %}
+        </dd>
+      </div>
+      <div class="overview-item">
+        <dt class="overview-label">运行环境 / AppID</dt>
+        <dd class="overview-value">
+          <span class="status-badge {% if qq_status.config.sandbox %}status-warning{% else %}status-pending{% endif %}">
+            {% if qq_status.config.sandbox %}沙箱环境{% else %}正式环境{% endif %}
+          </span>
+          <code>{{ qq_status.config.app_id or '未配置' }}</code>
+        </dd>
+      </div>
+      <div class="overview-item">
+        <dt class="overview-label">最近连接时间</dt>
+        <dd class="overview-value" id="qq-connected-at">{{ (qq_status.gateway.connected_at | short_time) or '—' }}</dd>
+      </div>
+      <div class="overview-item">
+        <dt class="overview-label">最近断开时间</dt>
+        <dd class="overview-value" id="qq-disconnected-at">{{ (qq_status.gateway.last_disconnect_at | short_time) or '—' }}</dd>
+      </div>
+      <div class="overview-item">
+        <dt class="overview-label">最近关闭码 / 重连次数</dt>
+        <dd class="overview-value">
+          <code id="qq-close-code">{{ qq_status.gateway.last_close_code or '—' }}</code>
+          <span class="field-hint">/ 重连 <span id="qq-reconnect-count">{{ qq_status.gateway.reconnect_count }}</span> 次</span>
+        </dd>
+      </div>
+      <div class="overview-item">
+        <dt class="overview-label">网络代理策略</dt>
+        <dd class="overview-value">
+          <span class="status-badge status-enriched">直连 QQ 网关</span>
+        </dd>
+      </div>
+    </dl>
+
+    <div id="qq-gw-error-box" class="alert alert-error" style="margin-top:14px;{% if not qq_status.gateway.last_error %}display:none;{% endif %}">
+      最近异常：<code id="qq-gw-error-text">{{ qq_status.gateway.last_error or '' }}</code>
+    </div>
+
+    <div class="qq-action-bar">
+      <form class="qq-inline-form" method="post" action="/settings/qq/reconnect">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+        <button type="submit" class="btn btn-secondary btn-sm">重新连接网关</button>
+      </form>
+
+      <form class="qq-inline-form" method="post" action="/settings/qq/toggle">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+        {% if qq_status.config.enabled %}
+        <input type="hidden" name="enabled" value="0" />
+        <button type="submit" class="btn btn-secondary btn-sm">停用 QQ 通道</button>
+        {% else %}
+        <input type="hidden" name="enabled" value="1" />
+        <button type="submit" class="btn btn-primary btn-sm">启用 QQ 通道</button>
+        {% endif %}
+      </form>
+
+      <form class="qq-inline-form" method="post" action="/settings/qq/reset" onsubmit="return confirm('确认清除 SQLite 覆盖配置并恢复为 .env 初始默认配置？');">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+        <button type="submit" class="btn btn-danger btn-sm">恢复为 .env 默认配置</button>
+      </form>
+    </div>
+  </section>
+
+  <!-- 2. Official One-Scan QR Onboarding Card -->
+  <section class="panel settings-card" aria-labelledby="qq-qr-bind-heading">
+    <div class="panel-header">
+      <h2 class="panel-title" id="qq-qr-bind-heading">官方扫码一键接入（推荐）</h2>
+      <span class="status-badge status-enriched">腾讯官方协议</span>
+    </div>
+    <p class="settings-desc">
+      调用腾讯 QQ 开放平台官方扫码绑定流程，手机 QQ 扫码确认后自动获取 <code>AppID</code>、AES-256-GCM 加密的 <code>AppSecret</code> 及你的单聊 <code>user_openid</code>，加密存入 SQLite 并立即热重载连接。
+    </p>
+    <div class="settings-actions">
+      <button type="button" class="btn btn-primary" id="btn-start-qr-bind">生成腾讯官方扫码绑定二维码</button>
+      <span class="field-hint">无需手动复制密钥，也无需重启服务。</span>
+    </div>
+
+    <div id="qr-bind-panel" class="qq-qr-wrap" style="display:none;">
+      <div class="qq-qr-box" id="qr-bind-svg"></div>
+      <div class="qq-qr-meta">
+        <div id="qr-bind-status" class="alert alert-info" style="margin-bottom:10px;">等待手机 QQ 扫码确认…</div>
+        <p class="field-hint" style="margin-bottom:8px;">
+          若当前设备不便扫码，可直接打开：
+          <a id="qr-bind-link" href="#" target="_blank" rel="noopener noreferrer">腾讯官方绑定链接</a>
+        </p>
+        <p class="field-hint">二维码有效期至：<code id="qr-bind-expires">—</code></p>
+      </div>
+    </div>
+  </section>
+
+  <!-- 3. Manual Credential Fallback Card -->
+  <section class="panel settings-card" aria-labelledby="qq-manual-heading">
+    <div class="panel-header">
+      <h2 class="panel-title" id="qq-manual-heading">手工配置凭证（兜底入口）</h2>
+      <span class="status-badge status-pending">加密存 SQLite</span>
+    </div>
+    <p class="settings-desc">
+      若已在 QQ 开放平台手动创建机器人，或需调整沙箱模式、外发链接与原生 Markdown 选项，可在此直接保存并热重载。
+    </p>
+
+    <form class="settings-form" method="post" action="/settings/qq/config">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+
+      <div class="field-group">
+        <label class="field-label" for="qq-app-id">Bot AppID</label>
+        <input
+          id="qq-app-id"
+          class="input"
+          type="text"
+          name="app_id"
+          value="{{ qq_status.config.app_id }}"
+          placeholder="例如 102000001"
+          autocomplete="off"
+        />
+      </div>
+
+      <div class="field-group">
+        <label class="field-label" for="qq-app-secret">Bot AppSecret</label>
+        <input
+          id="qq-app-secret"
+          class="input"
+          type="password"
+          name="app_secret"
+          value=""
+          autocomplete="new-password"
+          placeholder="{% if qq_status.config.has_secret %}{{ qq_status.config.secret_masked }}，留空保留原值{% else %}请输入机器人 AppSecret{% endif %}"
+        />
+        <p class="field-hint">
+          密钥以 AES-256-GCM 加密保存在 <code>kb.sqlite3</code> 中，页面与接口永远不回显明文；留空将保留现有密钥。
+        </p>
+      </div>
+
+      <div class="qq-checkbox-grid">
+        <label class="qq-checkbox-item">
+          <input type="checkbox" name="sandbox" value="1" {% if qq_status.config.sandbox %}checked{% endif %} />
+          <span>使用沙箱环境（Sandbox）</span>
+        </label>
+        <label class="qq-checkbox-item">
+          <input type="checkbox" name="enabled" value="1" {% if qq_status.config.enabled %}checked{% endif %} />
+          <span>启用 QQ 通道</span>
+        </label>
+        <label class="qq-checkbox-item">
+          <input type="checkbox" name="allow_outbound_urls" value="1" {% if qq_status.config.allow_outbound_urls %}checked{% endif %} />
+          <span>允许外发纯文本 URL</span>
+        </label>
+        <label class="qq-checkbox-item">
+          <input type="checkbox" name="enable_markdown" value="1" {% if qq_status.config.enable_markdown %}checked{% endif %} />
+          <span>启用 QQ 原生 Markdown</span>
+        </label>
+      </div>
+
+      <div class="settings-actions">
+        <button type="submit" class="btn btn-primary">保存并热重载 QQ 通道</button>
+        <span class="field-hint">不会修改 <code>.env</code> 文件；首次保存将继承当前 <code>.env</code> 中的白名单。</span>
+      </div>
+    </form>
+  </section>
+
+  <!-- 4. C2C Allowlist & Dual-Track Pairing Wizard Card -->
+  <section class="panel settings-card" aria-labelledby="qq-pairing-heading">
+    <div class="panel-header">
+      <h2 class="panel-title" id="qq-pairing-heading">C2C 单聊白名单与双轨配对向导</h2>
+      <span class="status-badge status-enriched">已允许 {{ qq_status.allowed_c2c_openids|length }} 人</span>
+    </div>
+    <p class="settings-desc">
+      出于私有知识库与个人记忆隔离要求，当前仅开放 C2C 单聊配对。开启 5 分钟配对模式后，可通过扫码添加机器人或向机器人发送 6 位一次性配对码自动完成授权，无需重启网关。
+    </p>
+
+    <div class="qq-action-bar" style="margin-top:0;margin-bottom:14px;">
+      <button type="button" class="btn btn-primary btn-sm" id="btn-start-pairing">开启 5 分钟配对模式</button>
+      <button
+        type="button"
+        class="btn btn-secondary btn-sm"
+        id="btn-cancel-pairing"
+        {% if not qq_status.pairing %}style="display:none;"{% endif %}
+      >取消配对</button>
+    </div>
+
+    <div
+      id="pairing-panel"
+      class="qq-pairing-box"
+      {% if not qq_status.pairing %}style="display:none;"{% endif %}
+      data-expires="{{ qq_status.pairing.expires_at if qq_status.pairing else '' }}"
+    >
+      <div class="qq-pairing-info">
+        <div class="overview-label">一次性配对码（单次有效，不区分大小写）</div>
+        <div class="qq-pairing-code-row">
+          <code class="qq-pairing-code" id="pairing-code">{{ qq_status.pairing.code if qq_status.pairing else '' }}</code>
+          <span class="status-badge status-warning" id="pairing-countdown">倒计时计算中…</span>
+        </div>
+        {% set auto_pair = qq_status.pairing and qq_status.pairing.can_pair_from_qr %}
+        {% set profile_qr = qq_status.pairing and qq_status.pairing.share_url and not auto_pair %}
+        <p class="field-hint" style="margin-top:8px;">
+          <span id="pairing-hint-auto" {% if not auto_pair %}hidden{% endif %}>扫码添加好友可自动配对，也可以</span>
+          <span id="pairing-hint-manual" {% if not profile_qr %}hidden{% endif %}>扫码打开机器人名片后，请</span>
+          在手机 QQ 给机器人单聊发送该配对码（或 <code>/pair 配对码</code>）。配对成功后页面将自动刷新。
+        </p>
+        <p class="field-hint" id="pairing-share-link-row" {% if not (qq_status.pairing and qq_status.pairing.share_url) %}style="display:none;"{% endif %}>
+          机器人分享链接：
+          <a id="pairing-share-link" href="{{ qq_status.pairing.share_url if qq_status.pairing and qq_status.pairing.share_url else '#' }}" target="_blank" rel="noopener noreferrer">打开机器人名片</a>
+        </p>
+      </div>
+      <div
+        class="qq-qr-box"
+        id="pairing-qr-svg"
+        {% if not (qq_status.pairing and qq_status.pairing.qr_svg) %}style="display:none;"{% endif %}
+      >{{ qq_status.pairing.qr_svg | safe if qq_status.pairing and qq_status.pairing.qr_svg else '' }}</div>
+    </div>
+
+    <div class="qq-section-divider"></div>
+
+    <h3 class="panel-subtitle" style="margin-top:0;">已允许的单聊 OpenID（C2C Allowlist）</h3>
+    {% if qq_status.allowed_c2c_openids %}
+    <div class="qq-table-wrap">
+      <table class="qq-table">
+        <thead>
+          <tr>
+            <th>User OpenID</th>
+            <th style="width:110px;text-align:right;">操作</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for uid in qq_status.allowed_c2c_openids %}
+          <tr>
+            <td><code class="qq-openid-code">{{ uid }}</code></td>
+            <td style="text-align:right;">
+              <form class="qq-inline-form" method="post" action="/settings/qq/allowlist/remove">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+                <input type="hidden" name="openid" value="{{ uid }}" />
+                <button type="submit" class="btn btn-danger btn-sm">移除</button>
+              </form>
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% else %}
+    <p class="field-hint">当前单聊白名单为空（未授权单聊消息会被静默拦截）。</p>
+    {% endif %}
+
+    <div class="qq-section-divider"></div>
+
+    <h3 class="panel-subtitle" style="margin-top:0;">最近拦截的未授权尝试（仅内存，最多 20 条，不保存消息正文）</h3>
+    <div id="qq-blocked-attempts" aria-live="polite">
+      {% with blocked_attempts = qq_status.blocked_attempts %}
+        {% include "qq_blocked_attempts.html" %}
+      {% endwith %}
+    </div>
+  </section>
+</div>
+
+<script>
+(function () {
+  var root = document.getElementById("qq-settings-root");
+  if (!root) return;
+  var csrfToken = root.getAttribute("data-csrf") || "";
+
+  // --- Official QR Onboarding ---
+  var btnStartQr = document.getElementById("btn-start-qr-bind");
+  var qrPanel = document.getElementById("qr-bind-panel");
+  var qrSvgBox = document.getElementById("qr-bind-svg");
+  var qrStatus = document.getElementById("qr-bind-status");
+  var qrLink = document.getElementById("qr-bind-link");
+  var qrExpires = document.getElementById("qr-bind-expires");
+  var qrPollTimer = null;
+  var qrPollVersion = 0;
+
+  function stopQrPoll() {
+    qrPollVersion += 1;
+    if (qrPollTimer) {
+      clearTimeout(qrPollTimer);
+      qrPollTimer = null;
+    }
+  }
+
+  function setQrStatus(text, kind) {
+    if (!qrStatus) return;
+    qrStatus.textContent = text;
+    qrStatus.className = "alert " + (kind === "error" ? "alert-error" : kind === "warning" ? "alert-warning" : "alert-info");
+  }
+
+  if (btnStartQr) {
+    btnStartQr.addEventListener("click", function () {
+      stopQrPoll();
+      btnStartQr.disabled = true;
+      btnStartQr.textContent = "正在生成二维码…";
+      fetch("/api/settings/qq/qr-bind/start", {
+        method: "POST",
+        headers: { "X-CSRF-Token": csrfToken }
+      })
+        .then(function (resp) {
+          return resp.json().then(function (data) {
+            return { ok: resp.ok, data: data };
+          });
+        })
+        .then(function (res) {
+          btnStartQr.disabled = false;
+          btnStartQr.textContent = "重新生成腾讯官方扫码绑定二维码";
+          if (!res.ok) {
+            if (qrPanel) qrPanel.style.display = "flex";
+            if (qrSvgBox) qrSvgBox.innerHTML = "";
+            setQrStatus((res.data && res.data.error) || "生成扫码二维码失败，请改用下方手工配置。", "error");
+            return;
+          }
+          if (qrPanel) qrPanel.style.display = "flex";
+          if (qrSvgBox) qrSvgBox.innerHTML = res.data.qr_svg || "";
+          if (qrLink) qrLink.href = res.data.connect_url || "#";
+          if (qrExpires) qrExpires.textContent = (res.data.expires_at || "").replace("T", " ").slice(0, 19);
+          setQrStatus("请使用手机 QQ 扫描二维码并确认绑定…", "info");
+
+          var taskId = res.data.task_id;
+          var pollVersion = qrPollVersion;
+          function pollBind() {
+            qrPollTimer = null;
+            fetch("/api/settings/qq/qr-bind/poll", {
+              method: "POST",
+              headers: { "X-CSRF-Token": csrfToken },
+              body: new URLSearchParams({ task_id: taskId })
+            })
+              .then(function (r) {
+                return r.json().then(function (d) { return { ok: r.ok, data: d }; });
+              })
+              .then(function (pollRes) {
+                if (pollVersion !== qrPollVersion) return;
+                if (!pollRes.ok) {
+                  stopQrPoll();
+                  setQrStatus(pollRes.data.detail || pollRes.data.error || "轮询扫码状态失败。", "error");
+                  return;
+                }
+                var st = pollRes.data.status;
+                if (st === "pending") {
+                  setQrStatus("已扫码，请在手机 QQ 上点击确认授权…", "warning");
+                } else if (st === "completed") {
+                  stopQrPoll();
+                  setQrStatus("绑定成功，QQ 通道已重新加载。", "info");
+                  window.location.href = "/settings/qq?saved=1";
+                  return;
+                } else if (st === "expired") {
+                  stopQrPoll();
+                  setQrStatus((pollRes.data && pollRes.data.error) || "二维码已过期，请重新生成。", "error");
+                  return;
+                }
+                qrPollTimer = setTimeout(pollBind, 2000);
+              })
+              .catch(function () {
+                if (pollVersion !== qrPollVersion) return;
+                stopQrPoll();
+                setQrStatus("轮询扫码状态时网络中断，请稍后重试。", "error");
+              });
+          }
+          qrPollTimer = setTimeout(pollBind, 2000);
+        })
+        .catch(function () {
+          btnStartQr.disabled = false;
+          btnStartQr.textContent = "生成腾讯官方扫码绑定二维码";
+          if (qrPanel) qrPanel.style.display = "flex";
+          setQrStatus("请求失败，请检查网络连接。", "error");
+        });
+    });
+  }
+
+  // --- Pairing Wizard & Live Gateway Status Poll ---
+  var btnStartPair = document.getElementById("btn-start-pairing");
+  var btnCancelPair = document.getElementById("btn-cancel-pairing");
+  var pairPanel = document.getElementById("pairing-panel");
+  var pairCodeEl = document.getElementById("pairing-code");
+  var pairCountdownEl = document.getElementById("pairing-countdown");
+  var pairQrEl = document.getElementById("pairing-qr-svg");
+  var pairLinkRow = document.getElementById("pairing-share-link-row");
+  var pairLinkEl = document.getElementById("pairing-share-link");
+  var pairAutoHint = document.getElementById("pairing-hint-auto");
+  var pairManualHint = document.getElementById("pairing-hint-manual");
+  var blockedAttempts = document.getElementById("qq-blocked-attempts");
+  var previousBlockedAttempts = null;
+
+  var pairingActive = !!(pairPanel && pairPanel.style.display !== "none");
+  var pairingExpiresAt = pairPanel ? pairPanel.getAttribute("data-expires") || "" : "";
+  var statusPollTimer = null;
+  var statusPollStopped = false;
+  var countdownTimer = null;
+
+  function stopCountdown() {
+    if (countdownTimer) {
+      clearInterval(countdownTimer);
+      countdownTimer = null;
+    }
+  }
+
+  function stopStatusPoll() {
+    if (statusPollTimer) {
+      clearTimeout(statusPollTimer);
+      statusPollTimer = null;
+    }
+  }
+
+  function updateCountdown() {
+    if (!pairingActive || !pairingExpiresAt || !pairCountdownEl) return;
+    var diffSec = Math.max(0, Math.floor((Date.parse(pairingExpiresAt) - Date.now()) / 1000));
+    var mm = Math.floor(diffSec / 60);
+    var ss = diffSec % 60;
+    pairCountdownEl.textContent = "剩余 " + mm + ":" + (ss < 10 ? "0" : "") + ss;
+    if (diffSec <= 0) {
+      stopCountdown();
+      pairingActive = false;
+      if (pairPanel) pairPanel.style.display = "none";
+      if (btnCancelPair) btnCancelPair.style.display = "none";
+      scheduleStatusPoll();
+    }
+  }
+
+  function scheduleStatusPoll() {
+    stopStatusPoll();
+    if (statusPollStopped) return;
+    var delayMs = pairingActive ? 2000 : 4000;
+    statusPollTimer = setTimeout(runStatusPoll, delayMs);
+  }
+
+  function runStatusPoll() {
+    statusPollTimer = null;
+    if (statusPollStopped) return;
+    if (document.hidden) {
+      scheduleStatusPoll();
+      return;
+    }
+    fetch("/api/settings/qq/status")
+      .then(function (r) {
+        if (r.status === 401) {
+          statusPollStopped = true;
+          stopCountdown();
+          return null;
+        }
+        return r.ok ? r.json() : null;
+      })
+      .then(function (data) {
+        if (!data) {
+          scheduleStatusPoll();
+          return;
+        }
+        updateGatewayStatusDom(data);
+        if (blockedAttempts) {
+          var snapshot = JSON.stringify(data.blocked_attempts);
+          if (snapshot !== previousBlockedAttempts && typeof data.blocked_attempts_html === "string") {
+            blockedAttempts.innerHTML = data.blocked_attempts_html;
+            previousBlockedAttempts = snapshot;
+          }
+        }
+        if (pairingActive && !data.pairing) {
+          stopCountdown();
+          stopStatusPoll();
+          pairingActive = false;
+          window.location.reload();
+          return;
+        }
+        scheduleStatusPoll();
+      })
+      .catch(function () {
+        scheduleStatusPoll();
+      });
+  }
+
+  function startPairingTimers() {
+    stopCountdown();
+    updateCountdown();
+    countdownTimer = setInterval(updateCountdown, 1000);
+    scheduleStatusPoll();
+  }
+
+  function updateGatewayStatusDom(data) {
+    if (!data || !data.gateway || !data.config) return;
+    var gw = data.gateway;
+    var cfg = data.config;
+    var badge = document.getElementById("qq-gw-badge");
+    if (badge) {
+      var label = "已停止";
+      var cls = "status-pending";
+      if (gw.state === "connected") { label = "已连接"; cls = "status-enriched"; }
+      else if (gw.state === "connecting") { label = "连接中"; cls = "status-warning"; }
+      else if (gw.state === "reconnecting") { label = "重连中"; cls = "status-warning"; }
+      else if (gw.state === "error") { label = "连接异常"; cls = "status-failed"; }
+      else if (!cfg.configured) { label = "未配置"; cls = "status-pending"; }
+      else if (!cfg.enabled) { label = "已停用"; cls = "status-pending"; }
+      badge.textContent = label;
+      badge.className = "status-badge " + cls;
+    }
+    var connEl = document.getElementById("qq-connected-at");
+    if (connEl) connEl.textContent = gw.connected_at ? gw.connected_at.replace("T", " ").slice(0, 16) : "—";
+    var discEl = document.getElementById("qq-disconnected-at");
+    if (discEl) discEl.textContent = gw.last_disconnect_at ? gw.last_disconnect_at.replace("T", " ").slice(0, 16) : "—";
+    var codeEl = document.getElementById("qq-close-code");
+    if (codeEl) codeEl.textContent = gw.last_close_code != null ? String(gw.last_close_code) : "—";
+    var recEl = document.getElementById("qq-reconnect-count");
+    if (recEl) recEl.textContent = String(gw.reconnect_count || 0);
+    var errBox = document.getElementById("qq-gw-error-box");
+    var errText = document.getElementById("qq-gw-error-text");
+    if (errBox && errText) {
+      if (gw.last_error) {
+        errText.textContent = gw.last_error;
+        errBox.style.display = "block";
+      } else {
+        errBox.style.display = "none";
+      }
+    }
+  }
+
+  if (btnStartPair) {
+    btnStartPair.addEventListener("click", function () {
+      btnStartPair.disabled = true;
+      fetch("/api/settings/qq/pairing/start", {
+        method: "POST",
+        headers: { "X-CSRF-Token": csrfToken }
+      })
+        .then(function (r) { return r.json().then(function (d) { return { ok: r.ok, data: d }; }); })
+        .then(function (res) {
+          btnStartPair.disabled = false;
+          if (!res.ok) return;
+          pairingActive = true;
+          pairingExpiresAt = res.data.expires_at || "";
+          if (pairPanel) {
+            pairPanel.style.display = "flex";
+            pairPanel.setAttribute("data-expires", pairingExpiresAt);
+          }
+          if (btnCancelPair) btnCancelPair.style.display = "inline-flex";
+          if (pairCodeEl) pairCodeEl.textContent = res.data.code || "";
+          if (pairAutoHint) pairAutoHint.hidden = !res.data.can_pair_from_qr;
+          if (pairManualHint) pairManualHint.hidden = !res.data.share_url || !!res.data.can_pair_from_qr;
+          if (pairQrEl) {
+            if (res.data.qr_svg) {
+              pairQrEl.innerHTML = res.data.qr_svg;
+              pairQrEl.style.display = "flex";
+            } else {
+              pairQrEl.innerHTML = "";
+              pairQrEl.style.display = "none";
+            }
+          }
+          if (pairLinkRow && pairLinkEl) {
+            if (res.data.share_url) {
+              pairLinkEl.href = res.data.share_url;
+              pairLinkRow.style.display = "block";
+            } else {
+              pairLinkRow.style.display = "none";
+            }
+          }
+          startPairingTimers();
+        })
+        .catch(function () {
+          btnStartPair.disabled = false;
+        });
+    });
+  }
+
+  if (btnCancelPair) {
+    btnCancelPair.addEventListener("click", function () {
+      fetch("/api/settings/qq/pairing/cancel", {
+        method: "POST",
+        headers: { "X-CSRF-Token": csrfToken }
+      })
+        .then(function () {
+          stopCountdown();
+          pairingActive = false;
+          if (pairPanel) pairPanel.style.display = "none";
+          btnCancelPair.style.display = "none";
+          scheduleStatusPoll();
+        })
+        .catch(function () {});
+    });
+  }
+
+  if (pairingActive) {
+    startPairingTimers();
+  } else {
+    scheduleStatusPoll();
+  }
+})();
+</script>
+{% endblock %}

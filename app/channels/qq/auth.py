@@ -14,6 +14,32 @@ class QQAuthError(RuntimeError):
     """QQ app authentication failed."""
 
 
+_TOKEN_ERROR_HINTS: dict[int, str] = {
+    100001: "missing or invalid request parameters",
+    100007: "invalid AppID or AppSecret",
+    100016: "invalid AppSecret",
+    10004: "invalid AppID or credentials",
+    11298: "server egress IP is not in QQ IP allowlist",
+    40023002: "server egress IP is not in QQ IP allowlist",
+}
+
+
+def _extract_error_code(data: object) -> int | None:
+    if not isinstance(data, dict):
+        return None
+    code = data.get("code")
+    if type(code) is int and code != 0:
+        return code
+    return None
+
+
+def _format_token_error_code(code: int) -> str:
+    hint = _TOKEN_ERROR_HINTS.get(code)
+    if hint is not None:
+        return f"code {code}: {hint}"
+    return f"code {code}"
+
+
 class QQTokenManager:
     def __init__(
         self,
@@ -65,7 +91,7 @@ class QQTokenManager:
     async def _fetch_token(self) -> tuple[str, float]:
         try:
             if self._http is None:
-                self._http = httpx.AsyncClient()
+                self._http = httpx.AsyncClient(trust_env=False)
             response = await self._http.post(
                 self._token_url,
                 json={"appId": self._app_id, "clientSecret": self._app_secret},
@@ -74,9 +100,29 @@ class QQTokenManager:
         except Exception:
             raise QQAuthError("QQ token request failed") from None
         if not response.is_success:
+            error_code: int | None = None
+            try:
+                error_code = _extract_error_code(response.json())
+            except (ValueError, TypeError, RecursionError):
+                error_code = None
+            if error_code is not None:
+                raise QQAuthError(
+                    f"QQ token request returned HTTP {response.status_code} "
+                    f"({_format_token_error_code(error_code)})"
+                )
             raise QQAuthError(f"QQ token request returned HTTP {response.status_code}")
         try:
             data = response.json()
+        except (ValueError, TypeError, RecursionError):
+            raise QQAuthError("QQ token response has an invalid token or expiry") from None
+        error_code = _extract_error_code(data)
+        if error_code is not None:
+            raise QQAuthError(
+                f"QQ token request returned error ({_format_token_error_code(error_code)})"
+            )
+        try:
+            if not isinstance(data, dict):
+                raise ValueError
             token = data["access_token"]
             expiry = data["expires_in"]
             if type(expiry) is not int and not isinstance(expiry, str):
