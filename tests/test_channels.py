@@ -460,6 +460,27 @@ async def test_router_captures_pure_urls_but_sends_prose_to_assistant(service):
     assert service.capture_url.await_count == 2
 
 
+async def test_router_article_cards_follow_channel_urls_and_link_notes_to_original_article(service):
+    channel = RecordingChannel(capabilities=ChannelCapabilities(allows_plain_urls=True))
+    router, _ = build_router(channel, service=service)
+    assert not router.settings.qq_allow_outbound_urls
+    article = service.storage.get_latest_captured_article.return_value
+    service.storage.get_article.return_value = article
+
+    replies = await router.handle_message(inbound("https://example.com"))
+    kb_url = f"{router.settings.normalized_base_url}/articles/{article.id}"
+    assert kb_url in replies[0].text
+    await router.on_enriched(article.model_copy(update={"status": "enriched"}))
+    assert kb_url in channel.sent[-1].text
+
+    service.storage.get_latest_captured_article.return_value = article.model_copy(
+        update={"id": "newer-article"}
+    )
+    await router.handle_message(inbound(f"/note --article {article.id} 要点摘录"))
+    service.storage.get_latest_captured_article.assert_not_called()
+    service.storage.add_annotation.assert_called_once_with(article.id, "要点摘录", source="qq")
+
+
 async def test_router_runner_commands():
     runner = RecordingRunner()
     router, _ = build_router(agy_runner=runner)

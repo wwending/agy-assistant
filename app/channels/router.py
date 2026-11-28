@@ -43,12 +43,12 @@ _COMMAND_HELP = {
     "/recent": "列出最近的文章",
     "/accounts": "列出公众号",
     "/search <query>": "搜索文章",
-    "/note <content>": "给最近收录的文章添加笔记",
+    "/note [--article <id>] <content>": "给指定文章或最近收录的文章添加笔记",
     "/jobs": "查看主动任务",
     "/weblogin": "获取网页端一次性登录链接与登录码",
 }
 _CORE_COMMANDS = {usage.split()[0] for usage in _COMMAND_HELP}
-_DEFAULT_PASSIVE_REPLY_TTL_SECONDS = 290.0
+_DEFAULT_PASSIVE_REPLY_TTL_SECONDS = 300.0
 _PENDING_ENRICHMENT_MAX_AGE_SECONDS = 3600.0
 _PENDING_ENRICHMENT_MAX_ARTICLES = 512
 
@@ -58,7 +58,7 @@ class _PendingEnrichment:
     channel_name: str
     session_key: str
     reply_to_message_id: str | None
-    captured_at: float
+    received_at: float
 
 
 class _Session(Protocol):
@@ -126,6 +126,8 @@ class _ArticleStorage(Protocol):
     def get_latest_captured_article(
         self, *, within_minutes: int | None = None
     ) -> ArticleDetail | None: ...
+
+    def get_article(self, article_id: str, /) -> ArticleDetail | None: ...
 
     def add_annotation(self, article_id: str, content: str, /, *, source: str) -> Annotation: ...
 
@@ -268,6 +270,7 @@ class AssistantRouter:
         return []
 
     async def handle_message(self, msg: InboundMessage) -> list[OutboundMessage]:
+        received_at = self._clock()
         channel = self.channel_registry.get(msg.channel)
         if channel is None:
             logger.warning("Message arrived from unregistered channel %s", msg.channel)
@@ -310,6 +313,7 @@ class AssistantRouter:
                                 channel_name=channel.name,
                                 session_key=msg.session_key,
                                 reply_to_message_id=msg.message_id,
+                                received_at=received_at,
                             )
                     confirmation = self._format_capture_confirmation(capture, channel)
                 except Exception:
@@ -425,12 +429,6 @@ class AssistantRouter:
             lines.append(f"• {job.name} · {state} · {job.schedule_expr} · {target or '未指定目标'}")
         return "\n".join(lines) or "暂无主动任务。"
 
-    def _channel_allows_outbound_urls(self, channel: Channel) -> bool:
-        allow_urls = bool(channel.capabilities.allows_plain_urls)
-        if channel.name == "qq":
-            allow_urls = allow_urls and bool(self.settings.qq_allow_outbound_urls)
-        return allow_urls
-
     def _article_web_url(self, article_id: str) -> str:
         return f"{self.settings.normalized_base_url}/articles/{article_id}"
 
@@ -441,6 +439,7 @@ class AssistantRouter:
         channel_name: str,
         session_key: str,
         reply_to_message_id: str | None,
+        received_at: float,
     ) -> None:
         now = self._clock()
         stale_ids = []
@@ -448,7 +447,7 @@ class AssistantRouter:
             fresh = [
                 entry
                 for entry in entries
-                if now - entry.captured_at < _PENDING_ENRICHMENT_MAX_AGE_SECONDS
+                if now - entry.received_at < _PENDING_ENRICHMENT_MAX_AGE_SECONDS
             ]
             if fresh:
                 self._pending_enrichments[existing_id] = fresh
@@ -467,7 +466,7 @@ class AssistantRouter:
                 channel_name=channel_name,
                 session_key=session_key,
                 reply_to_message_id=reply_to_message_id,
-                captured_at=now,
+                received_at=received_at,
             )
         )
         self._pending_enrichments[article_id] = entries
@@ -524,7 +523,7 @@ class AssistantRouter:
         else:
             lines.append("当前处于纯知识库模式（未启用 AI 自动整理），可使用 /note 追加批注。")
 
-        if article_id and self._channel_allows_outbound_urls(channel):
+        if article_id and channel.capabilities.allows_plain_urls:
             lines.append(f"知识库阅读：{self._article_web_url(article_id)}")
         return "\n".join(lines)
 
@@ -550,9 +549,9 @@ class AssistantRouter:
             if article.reuse_contexts:
                 lines.append("\n复用场景：")
                 lines.extend(f"• {ctx}" for ctx in article.reuse_contexts)
-            lines.append("\n可使用 /note <内容> 为这篇文章追加笔记。")
+            lines.append(f"\n可使用 /note --article {article.id} <内容> 为这篇文章追加笔记。")
 
-        if article.id and self._channel_allows_outbound_urls(channel):
+        if article.id and channel.capabilities.allows_plain_urls:
             lines.append(f"知识库阅读：{self._article_web_url(article.id)}")
         return "\n".join(lines)
 
@@ -568,7 +567,7 @@ class AssistantRouter:
             formatted = self._format_text(channel, self._format_enriched_card(article, channel))
             within_passive_window = (
                 bool(target.reply_to_message_id)
-                and (self._clock() - target.captured_at) < self.passive_reply_ttl_seconds
+                and (self._clock() - target.received_at) < self.passive_reply_ttl_seconds
             )
             if within_passive_window:
                 chunks = split_message_chunks(formatted, channel.capabilities.max_message_len)
@@ -640,12 +639,22 @@ class AssistantRouter:
         storage = self.service.storage
         if command == "/note":
             if not arg:
-                return "用法：/note <content>"
-            latest = storage.get_latest_captured_article(within_minutes=None)
-            if latest is None:
-                return "暂无可添加笔记的文章。"
-            storage.add_annotation(latest.id, arg, source=channel_name)
-            return f"已为《{latest.title}》添加笔记。"
+                return "用法：/note <content> 或 /note --article <id> <content>"
+            parts = arg.split(maxsplit=2)
+            if parts[0] == "--article":
+                if len(parts) != 3:
+                    return "用法：/note --article <id> <content>"
+                _, article_id, content = parts
+                article = storage.get_article(article_id)
+                missing = "未找到指定文章。"
+            else:
+                article = storage.get_latest_captured_article(within_minutes=None)
+                content = arg
+                missing = "暂无可添加笔记的文章。"
+            if article is None:
+                return missing
+            storage.add_annotation(article.id, content, source=channel_name)
+            return f"已为《{article.title}》添加笔记。"
         if command == "/accounts":
             return (
                 "\n".join(

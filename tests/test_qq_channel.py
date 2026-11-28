@@ -352,8 +352,8 @@ async def test_qq_enrichment_callback_reuses_passive_msg_id_and_sanitizes(qq_app
     assert qq_app.messages[0][1]["msg_id"] == "cap-msg-1"
     assert qq_app.messages[0][1]["msg_seq"] == 1
 
-    # Enrichment finishes 60s later (inside 5-minute passive reply window)
-    now = 160.0
+    # Enrichment finishes just inside the 5-minute passive reply window.
+    now = 399.0
     enriched = article.model_copy(
         update={
             "status": "enriched",
@@ -383,6 +383,7 @@ async def test_qq_enrichment_callback_reuses_passive_msg_id_and_sanitizes(qq_app
     assert "#逻辑 #表达" in content
     assert "• 周报汇报" in content
     assert "• 方案评审" in content
+    assert "/note --article art-enrich-1 <内容>" in content
 
 
 async def test_qq_enrichment_falls_back_to_proactive_after_window_or_passive_error(
@@ -402,19 +403,19 @@ async def test_qq_enrichment_falls_back_to_proactive_after_window_or_passive_err
         first_captured_at="2026-01-01T00:00:00Z",
         last_captured_at="2026-01-01T00:00:00Z",
     )
-    monkeypatch.setattr(
-        state.service,
-        "capture_url",
-        AsyncMock(
-            return_value=CaptureResult(article=article, is_recapture=False, enrichment_queued=True)
-        ),
-    )
+
+    async def capture_after_fetch(*_args, **_kwargs):
+        nonlocal now
+        now += 90.0
+        return CaptureResult(article=article, is_recapture=False, enrichment_queued=True)
+
+    monkeypatch.setattr(state.service, "capture_url", capture_after_fetch)
 
     await qq_app.channel.handle_gateway_event(
         C2C, direct_payload("https://mp.weixin.qq.com/s/timeout", "cap-timeout")
     )
-    # Advance past 5-minute passive reply window
-    now = 405.0
+    # Five minutes since receipt, but only 210 seconds since the fetch finished.
+    now = 400.0
     enriched = article.model_copy(
         update={
             "status": "enriched",
