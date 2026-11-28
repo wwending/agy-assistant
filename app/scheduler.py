@@ -18,6 +18,7 @@ from typing import Self, cast
 from pydantic import BaseModel, model_validator
 
 from app.agy_runner import AgyRunner, resolve_model_name
+from app.backends import ChatBackend, get_backend_name, is_backend_enabled
 from app.channels.base import extract_legacy_telegram_chat_id, normalize_session_key
 from app.config import Settings
 
@@ -395,7 +396,7 @@ class ProactiveScheduler:
     def __init__(
         self,
         settings: Settings,
-        runner: AgyRunner,
+        runner: ChatBackend | AgyRunner,
         notify_callback: Callable[[int, str], Awaitable[bool | None]]
         | Callable[[str, str], Awaitable[bool | None]]
         | None = None,
@@ -820,6 +821,15 @@ class ProactiveScheduler:
             self._mark_job_scheduled_run(job, run_ts)
         else:
             self._touch_last_run(job.id, run_ts)
+
+        if not is_backend_enabled(self.runner):
+            logger.info(
+                "Skipping proactive job %s (%s): AI backend %r is disabled.",
+                job.id,
+                job.name,
+                get_backend_name(self.runner),
+            )
+            return ""
 
         result = await self.runner.run_turn(
             job.target_session_key,

@@ -8,6 +8,7 @@ import unicodedata
 from collections.abc import Awaitable, Callable, Sequence
 from typing import TYPE_CHECKING, Any, Protocol
 
+from app.backends.base import DISABLED_CHAT_MESSAGE, get_backend_name, is_backend_enabled
 from app.plugins import PluginContext, PluginManager, PluginResult
 
 from .base import (
@@ -307,9 +308,25 @@ class AssistantRouter:
         elif command in {"/recent", "/accounts", "/search", "/note"}:
             text = self._article_command(command, arg, msg.channel)
         elif command == "/deep" and not arg:
-            text = "用法：/deep <prompt>"
+            text = (
+                DISABLED_CHAT_MESSAGE
+                if runner is not None and not is_backend_enabled(runner)
+                else "用法：/deep <prompt>"
+            )
         elif runner is None:
             text = "助手暂不可用。"
+        elif not is_backend_enabled(runner):
+            if command == "/compact":
+                result = (
+                    await runner.compact_session(msg.session_key, arg)
+                    if arg
+                    else await runner.compact_session(msg.session_key)
+                )
+                text = result.response or DISABLED_CHAT_MESSAGE
+            elif command == "/deep":
+                return await self._run_turn(channel, msg, arg, force_deep=True)
+            else:
+                text = DISABLED_CHAT_MESSAGE
         elif command == "/deep":
             return await self._run_turn(channel, msg, arg, force_deep=True)
         elif command == "/new":
@@ -345,11 +362,15 @@ class AssistantRouter:
             count = sum(account.article_count for account in accounts)
             lines.append(f"知识库：{count} 篇文章 / {len(accounts)} 个公众号")
         if self.agy_runner is not None:
-            session = self.agy_runner.get_session(session_key)
-            lines.append(
-                f"当前模型：{session.active_model} | {session.turn_count} 轮 "
-                f"| 上轮输入 {session.last_input_tokens} tokens"
-            )
+            backend_name = get_backend_name(self.agy_runner, default="agy")
+            if is_backend_enabled(self.agy_runner):
+                session = self.agy_runner.get_session(session_key)
+                lines.append(
+                    f"AI 后端：{backend_name} | 当前模型：{session.active_model} "
+                    f"| {session.turn_count} 轮 | 上轮输入 {session.last_input_tokens} tokens"
+                )
+            else:
+                lines.append(f"AI 后端：{backend_name}（纯知识库模式）")
         if self.scheduler is not None:
             jobs = self.scheduler.list_jobs()
             lines.append(f"主动任务：{sum(job.enabled for job in jobs)}/{len(jobs)} 项启用")
@@ -402,6 +423,14 @@ class AssistantRouter:
         runner = self.agy_runner
         if runner is None:
             return []
+        if not is_backend_enabled(runner):
+            result = await runner.run_turn(msg.session_key, text, force_deep=force_deep)
+            return await self.send_reply(
+                channel,
+                msg.session_key,
+                result.response or DISABLED_CHAT_MESSAGE,
+                reply_to_message_id=msg.message_id,
+            )
         prompt = sanitize_assistant_prompt(text)
         if msg.attachments:
             attachments = "\n".join(

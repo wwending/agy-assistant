@@ -44,6 +44,9 @@ class Settings(BaseSettings):
     host: str = "127.0.0.1"
     port: int = 8765
 
+    # Pluggable AI Backend selection: "auto" | "agy" | "none" (ADR-0008)
+    ai_backend: str = "auto"
+
     # Antigravity (agy) CLI Personal Assistant & Enrichment settings (ADR-0004 / ADR-0005)
     agy_bin: str = "/usr/local/bin/agy"
     agy_user: str = "assistant"

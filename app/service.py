@@ -6,6 +6,7 @@ import asyncio
 import logging
 from collections.abc import Awaitable, Callable
 
+from app.backends import EnrichmentBackend, EnrichmentDisabledError, is_backend_enabled
 from app.config import Settings
 from app.enricher import CodexEnricher
 from app.models import Annotation, ArticleDetail, CaptureResult
@@ -25,7 +26,7 @@ class ArticleService:
         settings: Settings,
         storage: ArticleStorage,
         scraper: ArticleScraper,
-        enricher: CodexEnricher,
+        enricher: EnrichmentBackend | CodexEnricher,
         on_enriched: OnEnrichedCallback | None = None,
     ) -> None:
         self.settings = settings
@@ -52,6 +53,11 @@ class ArticleService:
         """Register an async listener invoked whenever an Article finishes Enrichment."""
         if callback not in self._callbacks:
             self._callbacks.append(callback)
+
+    @property
+    def enrichment_enabled(self) -> bool:
+        """Return True when the configured enrichment backend is enabled."""
+        return is_backend_enabled(self.enricher)
 
     @property
     def worker_running(self) -> bool:
@@ -110,14 +116,22 @@ class ArticleService:
                 logger.warning("on_enriched callback failed for article %s: %s", article.id, exc)
 
     async def enrich_article_now(self, article_id: str) -> ArticleDetail:
-        """Run Codex Enrichment immediately for `article_id`.
+        """Run AI Enrichment immediately for `article_id`.
 
         On failure, leaves the Article safely persisted in `unenriched` status with
-        `enrichment_error` recorded (ADR-0002).
+        `enrichment_error` recorded (ADR-0002). When the Enrichment backend is disabled,
+        skips cleanly without mutating the Article into a failed state.
         """
         article = self.storage.get_article(article_id)
         if article is None:
             raise KeyError(f"Article not found: {article_id}")
+
+        if not self.enrichment_enabled:
+            logger.info(
+                "Skipping enrichment for article %s: AI enrichment backend is disabled.",
+                article_id,
+            )
+            return article
 
         self.storage.update_enrichment(article_id, None, status="enriching", error=None)
         try:
@@ -127,6 +141,17 @@ class ArticleService:
                 article_id,
                 result,
                 status="enriched",
+                error=None,
+            )
+        except EnrichmentDisabledError:
+            logger.info(
+                "Skipping enrichment for article %s: AI enrichment backend reported disabled.",
+                article_id,
+            )
+            return self.storage.update_enrichment(
+                article_id,
+                None,
+                status="unenriched",
                 error=None,
             )
         except Exception as exc:
@@ -154,7 +179,7 @@ class ArticleService:
         if existing is not None and not force_refresh:
             updated = self.storage.record_recapture(existing.id, source=source)
             enrichment_queued = False
-            if updated.status != "enriched":
+            if updated.status != "enriched" and self.enrichment_enabled:
                 self._enqueue_enrichment(updated.id)
                 enrichment_queued = True
             return CaptureResult(
@@ -178,11 +203,14 @@ class ArticleService:
             article_id=article_id,
             force_refresh=force_refresh,
         )
-        self._enqueue_enrichment(article.id)
+        enrichment_queued = False
+        if self.enrichment_enabled:
+            self._enqueue_enrichment(article.id)
+            enrichment_queued = True
         return CaptureResult(
             article=article,
             is_recapture=is_recapture,
-            enrichment_queued=True,
+            enrichment_queued=enrichment_queued,
         )
 
     async def reenrich_article(
@@ -194,6 +222,13 @@ class ArticleService:
         article = self.storage.get_article(article_id)
         if article is None:
             raise KeyError(f"Article not found: {article_id}")
+
+        if not self.enrichment_enabled:
+            logger.info(
+                "Skipping re-enrichment for article %s: AI enrichment backend is disabled.",
+                article_id,
+            )
+            return article
 
         if run_immediately or not self.worker_running:
             return await self.enrich_article_now(article_id)

@@ -10,6 +10,13 @@ from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
 
 from app.agy_runner import AgyRunner
+from app.backends import (
+    ChatBackend,
+    create_chat_backend,
+    create_enrichment_backend,
+    get_backend_name,
+    resolve_ai_backend,
+)
 from app.channels import (
     AssistantRouter,
     ChannelRegistry,
@@ -18,7 +25,6 @@ from app.channels import (
     parse_session_key,
 )
 from app.config import Settings, get_settings
-from app.enricher import AgyEnricher
 from app.mcp_server import create_mcp_router
 from app.plugins import PluginContext, PluginManager
 from app.scheduler import ProactiveScheduler
@@ -37,19 +43,30 @@ STATIC_DIR = Path(__file__).resolve().parent / "static"
 def create_app(
     settings: Settings | None = None,
     service: ArticleService | None = None,
-    agy_runner: AgyRunner | None = None,
+    agy_runner: ChatBackend | AgyRunner | None = None,
     scheduler: ProactiveScheduler | None = None,
 ) -> FastAPI:
     """Construct and wire FastAPI (Web UI, Capture API, KB & Scheduler MCP, Telegram Bot, Assistant)."""
     explicit_config = any(x is not None for x in (settings, service, agy_runner, scheduler))
     cfg = settings or (service.settings if service is not None else get_settings())
 
-    runner = agy_runner or AgyRunner(settings=cfg)
+    if agy_runner is None:
+        resolved_backend = resolve_ai_backend(cfg)
+        runner: ChatBackend | AgyRunner = create_chat_backend(
+            cfg, resolved_backend=resolved_backend
+        )
+    else:
+        runner = agy_runner
+        resolved_backend = get_backend_name(runner, default="agy")
 
     if service is None:
         storage = ArticleStorage(cfg.data_dir)
         scraper = ArticleScraper(cfg.data_dir)
-        enricher = AgyEnricher(cfg, semaphore=runner._global_semaphore)
+        enricher = create_enrichment_backend(
+            cfg,
+            semaphore=runner._global_semaphore,
+            resolved_backend=resolved_backend,
+        )
         svc = ArticleService(
             settings=cfg,
             storage=storage,
@@ -148,6 +165,8 @@ def create_app(
     application.state.storage = storage
     application.state.service = svc
     application.state.agy_runner = runner
+    application.state.ai_backend_name = resolved_backend
+    application.state.ai_backend_configured = (cfg.ai_backend or "auto").strip().lower()
     application.state.scheduler = sched
     application.state.telegram_bot = telegram_bot
     application.state.channel_registry = channel_registry

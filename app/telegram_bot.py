@@ -15,6 +15,12 @@ from typing import TYPE_CHECKING, Any
 
 import httpx
 
+from app.backends import (
+    DISABLED_CHAT_MESSAGE,
+    DISABLED_ENRICHMENT_MESSAGE,
+    get_backend_name,
+    is_backend_enabled,
+)
 from app.channels.base import (
     InboundMessage,
     OutboundMessage,
@@ -31,6 +37,7 @@ from app.service import ArticleService
 
 if TYPE_CHECKING:
     from app.agy_runner import AgyRunner, AgyStreamEvent, AgyTurnResult
+    from app.backends.base import ChatBackend
     from app.scheduler import ProactiveScheduler, ScheduledJob
 
 logger = logging.getLogger(__name__)
@@ -440,7 +447,7 @@ class TelegramBot:
         self,
         settings: Settings,
         service: ArticleService,
-        agy_runner: AgyRunner | None = None,
+        agy_runner: ChatBackend | AgyRunner | None = None,
         scheduler: ProactiveScheduler | None = None,
         client: httpx.AsyncClient | None = None,
         *,
@@ -947,6 +954,17 @@ class TelegramBot:
     ) -> None:
         assert self.agy_runner is not None
 
+        if not is_backend_enabled(self.agy_runner):
+            disabled_result = await self.agy_runner.run_turn(chat_id, text, force_deep=force_deep)
+            reply_text = (disabled_result.response or DISABLED_CHAT_MESSAGE).strip()
+            await self.send_message(
+                chat_id,
+                html.escape(reply_text),
+                reply_to_message_id=user_msg_id,
+                fallback_plain_text=reply_text,
+            )
+            return
+
         prefixes: list[str] = []
 
         # 1. Reply-to-Article card context injection.
@@ -1174,11 +1192,18 @@ class TelegramBot:
                 self.storage.link_telegram_message(bot_msg_id, article.id)
             return
 
-        confirm_text = (
-            f"已永久存档：《<b>{html.escape(article.title)}</b>》\n"
-            f"公众号：{html.escape(article.official_account)} | 图片 {article.image_count} 张\n"
-            f"正在调用 AGY 自动整理..."
-        )
+        if result.enrichment_queued:
+            confirm_text = (
+                f"已永久存档：《<b>{html.escape(article.title)}</b>》\n"
+                f"公众号：{html.escape(article.official_account)} | 图片 {article.image_count} 张\n"
+                f"正在调用 AGY 自动整理..."
+            )
+        else:
+            confirm_text = (
+                f"已永久存档：《<b>{html.escape(article.title)}</b>》\n"
+                f"公众号：{html.escape(article.official_account)} | 图片 {article.image_count} 张\n"
+                "当前处于纯知识库模式（未启用 AI 自动整理），可使用 /note 追加批注。"
+            )
         keyboard = {"inline_keyboard": [[{"text": "打开原文", "url": web_url}]]}
         bot_msg_id = await self.send_message(
             chat_id,
@@ -1361,6 +1386,14 @@ class TelegramBot:
                     reply_to_message_id=user_msg_id,
                 )
                 return
+            if not is_backend_enabled(self.agy_runner):
+                await self.send_message(
+                    chat_id,
+                    html.escape(DISABLED_CHAT_MESSAGE),
+                    reply_to_message_id=user_msg_id,
+                    fallback_plain_text=DISABLED_CHAT_MESSAGE,
+                )
+                return
             self.agy_runner.reset_session(chat_id)
             await self.send_message(
                 chat_id,
@@ -1377,6 +1410,20 @@ class TelegramBot:
                     reply_to_message_id=user_msg_id,
                 )
                 return
+            if not is_backend_enabled(self.agy_runner):
+                res = (
+                    await self.agy_runner.compact_session(chat_id, arg)
+                    if arg
+                    else await self.agy_runner.compact_session(chat_id)
+                )
+                reply_plain = (res.response or DISABLED_CHAT_MESSAGE).strip()
+                await self.send_message(
+                    chat_id,
+                    html.escape(reply_plain),
+                    reply_to_message_id=user_msg_id,
+                    fallback_plain_text=reply_plain,
+                )
+                return
             notice_id = await self.send_message(
                 chat_id,
                 "🧹 正在压缩整理当前对话上下文...",
@@ -1389,6 +1436,8 @@ class TelegramBot:
             status_upper = (res.status or "").upper()
             if status_upper == "NOOP":
                 reply_text = f"ℹ️ {html.escape(res.response or '当前尚无活跃对话，无需压缩。')}"
+            elif status_upper == "DISABLED":
+                reply_text = html.escape(res.response or DISABLED_CHAT_MESSAGE)
             elif status_upper in {"SUCCESS", "OK"}:
                 detail = f"\n{html.escape(res.response[:400])}" if res.response else ""
                 reply_text = f"✅ 对话上下文已完成压缩整理。{detail}"
@@ -1408,6 +1457,14 @@ class TelegramBot:
                     chat_id,
                     "当前未启用个人助手对话后端。",
                     reply_to_message_id=user_msg_id,
+                )
+                return
+            if not is_backend_enabled(self.agy_runner):
+                await self.send_message(
+                    chat_id,
+                    html.escape(DISABLED_CHAT_MESSAGE),
+                    reply_to_message_id=user_msg_id,
+                    fallback_plain_text=DISABLED_CHAT_MESSAGE,
                 )
                 return
             if not arg:
@@ -1457,6 +1514,14 @@ class TelegramBot:
                     reply_to_message_id=user_msg_id,
                 )
                 return
+            if not is_backend_enabled(self.agy_runner):
+                await self.send_message(
+                    chat_id,
+                    html.escape(DISABLED_CHAT_MESSAGE),
+                    reply_to_message_id=user_msg_id,
+                    fallback_plain_text=DISABLED_CHAT_MESSAGE,
+                )
+                return
             if not arg:
                 await self.send_message(
                     chat_id,
@@ -1479,6 +1544,14 @@ class TelegramBot:
                     chat_id,
                     "当前未启用个人助手对话后端。",
                     reply_to_message_id=user_msg_id,
+                )
+                return
+            if not is_backend_enabled(self.agy_runner):
+                await self.send_message(
+                    chat_id,
+                    html.escape(DISABLED_CHAT_MESSAGE),
+                    reply_to_message_id=user_msg_id,
+                    fallback_plain_text=DISABLED_CHAT_MESSAGE,
                 )
                 return
             cancelled = await self.agy_runner.cancel_chat(chat_id)
@@ -1588,6 +1661,14 @@ class TelegramBot:
             return
 
         if cmd == "/reenrich":
+            if not self.service.enrichment_enabled:
+                await self.send_message(
+                    chat_id,
+                    html.escape(DISABLED_ENRICHMENT_MESSAGE),
+                    reply_to_message_id=user_msg_id,
+                    fallback_plain_text=DISABLED_ENRICHMENT_MESSAGE,
+                )
+                return
             article_id: str | None = None
             reply_msg = message.get("reply_to_message")
             if isinstance(reply_msg, dict) and isinstance(reply_msg.get("message_id"), int):
@@ -1655,12 +1736,17 @@ class TelegramBot:
         ]
 
         if self.agy_runner is not None:
-            session = self.agy_runner.get_session(chat_id)
+            backend_name = get_backend_name(self.agy_runner, default="agy")
             lines.append(f"\n<b>🌿 {html.escape(self._assistant_name)} 助手状态</b>")
-            lines.append(f"• 当前模型：<code>{html.escape(session.active_model)}</code>")
-            lines.append(
-                f"• 当前会话：{session.turn_count} 轮 | 上轮输入 {session.last_input_tokens} tokens"
-            )
+            if is_backend_enabled(self.agy_runner):
+                session = self.agy_runner.get_session(chat_id)
+                lines.append(f"• AI 后端：<code>{html.escape(backend_name)}</code>")
+                lines.append(f"• 当前模型：<code>{html.escape(session.active_model)}</code>")
+                lines.append(
+                    f"• 当前会话：{session.turn_count} 轮 | 上轮输入 {session.last_input_tokens} tokens"
+                )
+            else:
+                lines.append(f"• AI 后端：<code>{html.escape(backend_name)}</code>（纯知识库模式）")
             if self.scheduler is not None:
                 jobs = self.scheduler.list_jobs()
                 enabled_cnt = sum(1 for j in jobs if j.enabled)
@@ -1848,6 +1934,16 @@ class TelegramBot:
         msg_id = msg.get("message_id")
 
         if data.startswith("reenrich:"):
+            if not self.service.enrichment_enabled:
+                if cb_id:
+                    await self.answer_callback_query(cb_id, "当前未启用 AI 自动整理后端")
+                if isinstance(chat_id, int):
+                    await self.send_message(
+                        chat_id,
+                        html.escape(DISABLED_ENRICHMENT_MESSAGE),
+                        fallback_plain_text=DISABLED_ENRICHMENT_MESSAGE,
+                    )
+                return
             article_id = data.split(":", 1)[1].strip()
             article = self.storage.get_article(article_id)
             if article is None:
@@ -1869,9 +1965,9 @@ class TelegramBot:
             return
 
         if data.startswith("model:"):
-            if self.agy_runner is None:
+            if self.agy_runner is None or not is_backend_enabled(self.agy_runner):
                 if cb_id:
-                    await self.answer_callback_query(cb_id, "未启用助手后端")
+                    await self.answer_callback_query(cb_id, "当前未启用 AI 后端")
                 return
             choice = data.split(":", 1)[1].strip()
             if isinstance(chat_id, int):
@@ -1924,6 +2020,10 @@ class TelegramBot:
             if self.scheduler is None:
                 if cb_id:
                     await self.answer_callback_query(cb_id, "调度器未启用")
+                return
+            if self.agy_runner is not None and not is_backend_enabled(self.agy_runner):
+                if cb_id:
+                    await self.answer_callback_query(cb_id, "当前未启用 AI 后端，已跳过执行")
                 return
             job_id = data.split(":", 1)[1].strip()
             job = self.scheduler.get_job(job_id)
