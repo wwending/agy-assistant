@@ -3,10 +3,9 @@
 from __future__ import annotations
 
 import asyncio
-import inspect
 import logging
 from collections.abc import Awaitable, Callable
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 
 from app.channels.base import Channel
 from app.channels.registry import ChannelRegistry
@@ -43,24 +42,15 @@ def _default_channel_factory(
     blocked_attempt_handler: Callable[[str, str], None],
     allowlist_provider: Callable[[], tuple[set[str], set[str], bool]],
 ) -> Channel:
-    """Construct QQChannel, forwarding Slice A pairing/allowlist hooks when supported."""
-    kwargs: dict[str, Any] = {
-        "settings": settings,
-        "router": router,
-    }
-    optional_hooks: dict[str, Any] = {
-        "pairing_code_handler": pairing_code_handler,
-        "friend_add_handler": friend_add_handler,
-        "blocked_attempt_handler": blocked_attempt_handler,
-        "allowlist_provider": allowlist_provider,
-    }
-    params = inspect.signature(QQChannel.__init__).parameters
-    accepts_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
-    for key, value in optional_hooks.items():
-        if accepts_var_kw or key in params:
-            kwargs[key] = value
-    ctor: Any = QQChannel
-    return cast(Channel, ctor(**kwargs))
+    """Construct QQChannel with live pairing, blocked-attempt, and allowlist hooks."""
+    return QQChannel(
+        settings=settings,
+        router=router,
+        pairing_code_handler=pairing_code_handler,
+        friend_add_handler=friend_add_handler,
+        blocked_attempt_handler=blocked_attempt_handler,
+        allowlist_provider=allowlist_provider,
+    )
 
 
 def _status_to_dict(raw_status: Any, *, sandbox_fallback: bool) -> dict[str, Any]:
@@ -114,6 +104,7 @@ class QQChannelManager:
         pairing: QQPairingManager | None = None,
         onboarding: QQOnboardingService | None = None,
         channel_factory: ChannelFactory | None = None,
+        on_channel_changed: Callable[[Channel | None], None] | None = None,
     ) -> None:
         self._base_settings = base_settings
         self._store = store
@@ -122,8 +113,16 @@ class QQChannelManager:
         self._pairing = pairing or QQPairingManager()
         self._onboarding = onboarding or QQOnboardingService()
         self._channel_factory = channel_factory or _default_channel_factory
+        self._on_channel_changed = on_channel_changed
         self._lock = asyncio.Lock()
         self._active_channel: Channel | None = None
+        self._active_started = False
+        self._prepared_config: QQEffectiveConfig | None = None
+
+    def _set_active_channel(self, channel: Channel | None) -> None:
+        self._active_channel = channel
+        if self._on_channel_changed is not None:
+            self._on_channel_changed(channel)
 
     @property
     def active_channel(self) -> Channel | None:
@@ -177,12 +176,55 @@ class QQChannelManager:
             allowlist_provider=self._get_allowlist_snapshot,
         )
 
+    def _effective_settings(self, effective: QQEffectiveConfig) -> Settings:
+        if not effective.has_override:
+            return self._base_settings
+        return effective.to_settings(self._base_settings)
+
+    def prepare_initial(self, *, init_db: bool = True) -> QQEffectiveConfig | None:
+        """Synchronously instantiate and register QQChannel before lifespan startup."""
+        if init_db:
+            self._store.init_db()
+            effective = self._store.load_effective()
+        elif self._store.db_path.is_file():
+            effective = self._store.load_effective()
+        else:
+            if not self._base_settings.qq_bot_configured:
+                self._set_active_channel(None)
+                self._active_started = False
+                self._prepared_config = None
+                return None
+            new_channel = self._create_channel(self._base_settings)
+            self._registry.unregister("qq")
+            self._registry.register(new_channel)
+            self._set_active_channel(new_channel)
+            self._active_started = False
+            self._prepared_config = None
+            return None
+
+        self._registry.unregister("qq")
+        if not effective.enabled or not effective.is_configured:
+            self._set_active_channel(None)
+            self._active_started = False
+            self._prepared_config = effective
+            return effective
+
+        new_channel = self._create_channel(self._effective_settings(effective))
+        self._registry.register(new_channel)
+        self._set_active_channel(new_channel)
+        self._active_started = False
+        self._prepared_config = effective
+        return effective
+
     async def _stop_active_locked(self) -> None:
         old = self._active_channel
-        self._active_channel = None
+        was_started = self._active_started
+        self._active_started = False
+        self._prepared_config = None
+        self._set_active_channel(None)
         registered = self._registry.unregister("qq")
         target = old or registered
-        if target is not None:
+        if target is not None and (was_started or old is None):
             try:
                 await target.stop()
             except Exception:
@@ -194,15 +236,17 @@ class QQChannelManager:
         if not effective.enabled or not effective.is_configured:
             return effective
 
-        effective_settings = effective.to_settings(self._base_settings)
+        effective_settings = self._effective_settings(effective)
         new_channel = self._create_channel(effective_settings)
         self._registry.register(new_channel)
-        self._active_channel = new_channel
+        self._set_active_channel(new_channel)
         try:
             await new_channel.start()
+            self._active_started = True
         except Exception:
             self._registry.unregister("qq")
-            self._active_channel = None
+            self._set_active_channel(None)
+            self._active_started = False
             try:
                 await new_channel.stop()
             except Exception:
@@ -215,6 +259,33 @@ class QQChannelManager:
         self._store.init_db()
         async with self._lock:
             try:
+                effective = self._store.load_effective()
+                if (
+                    self._active_channel is not None
+                    and not self._active_started
+                    and effective.enabled
+                    and effective.is_configured
+                    and (
+                        self._prepared_config == effective
+                        or (self._prepared_config is None and not effective.has_override)
+                    )
+                ):
+                    channel = self._active_channel
+                    try:
+                        await channel.start()
+                        self._active_started = True
+                        self._prepared_config = None
+                        return effective
+                    except Exception:
+                        self._registry.unregister("qq")
+                        self._set_active_channel(None)
+                        self._active_started = False
+                        self._prepared_config = None
+                        try:
+                            await channel.stop()
+                        except Exception:
+                            logger.exception("Error cleaning up failed QQ channel start")
+                        raise
                 return await self._reload_locked()
             except Exception:
                 logger.exception("Initial QQ channel startup failed")

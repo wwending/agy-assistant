@@ -19,10 +19,16 @@ from app.backends import (
 )
 from app.channels import (
     AssistantRouter,
+    Channel,
     ChannelRegistry,
-    QQChannel,
     TelegramChannel,
     parse_session_key,
+)
+from app.channels.qq import (
+    QQChannelManager,
+    QQOnboardingService,
+    QQPairingManager,
+    QQRuntimeStore,
 )
 from app.config import Settings, get_settings
 from app.mcp_server import create_mcp_router
@@ -80,10 +86,14 @@ def create_app(
 
     sched = scheduler or ProactiveScheduler(settings=cfg, runner=runner)
     web_auth = WebAuthStore(cfg)
+    qq_store = QQRuntimeStore(cfg)
+    qq_pairing = QQPairingManager()
+    qq_onboarding = QQOnboardingService()
 
     if explicit_config:
         storage.init_db()
         web_auth.init_db()
+        qq_store.init_db()
         runner.init_db()
         sched.init_db()
 
@@ -118,9 +128,21 @@ def create_app(
     )
     telegram_channel = TelegramChannel(telegram_bot)
     channel_registry.register(telegram_channel)
-    qq_channel = QQChannel(settings=cfg, router=router) if cfg.qq_bot_configured else None
-    if qq_channel is not None:
-        channel_registry.register(qq_channel)
+
+    application: FastAPI
+
+    def _on_qq_channel_changed(channel: Channel | None) -> None:
+        application.state.qq_channel = channel
+
+    qq_manager = QQChannelManager(
+        base_settings=cfg,
+        store=qq_store,
+        registry=channel_registry,
+        router=router,
+        pairing=qq_pairing,
+        onboarding=qq_onboarding,
+        on_channel_changed=_on_qq_channel_changed,
+    )
 
     if sched.notify_session_callback is None and sched.notify_callback is None:
 
@@ -142,6 +164,7 @@ def create_app(
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         storage.init_db()
         web_auth.init_db()
+        qq_store.init_db()
         runner.init_db()
         sched.init_db()
         sched.seed_default_jobs()
@@ -150,10 +173,18 @@ def create_app(
             plugin_manager.discover_directory(cfg.plugins_dir)
             plugin_manager.discover_entry_points()
             await plugin_manager.startup(plugin_context)
-            await channel_registry.start_all()
+            for ch in channel_registry.list_channels():
+                if ch is qq_manager.active_channel:
+                    continue
+                try:
+                    await ch.start()
+                except Exception:
+                    logger.exception("Could not start channel %s", ch.name)
+            await qq_manager.start_initial()
             sched.start()
             yield
         finally:
+            await qq_manager.stop()
             await channel_registry.stop_all()
             await plugin_manager.shutdown()
             await sched.stop()
@@ -179,8 +210,11 @@ def create_app(
     application.state.plugin_manager = plugin_manager
     application.state.router = router
     application.state.telegram_channel = telegram_channel
-    application.state.qq_channel = qq_channel
+    application.state.qq_manager = qq_manager
+    application.state.qq_channel = None
     application.state.web_auth = web_auth
+
+    qq_manager.prepare_initial(init_db=explicit_config)
 
     if STATIC_DIR.is_dir():
         application.mount(
@@ -191,7 +225,14 @@ def create_app(
 
     application.include_router(create_mcp_router(settings=cfg, storage=storage))
     application.include_router(create_scheduler_mcp_router(settings=cfg, scheduler=sched))
-    application.include_router(create_web_router(settings=cfg, service=svc, web_auth=web_auth))
+    application.include_router(
+        create_web_router(
+            settings=cfg,
+            service=svc,
+            web_auth=web_auth,
+            qq_manager=qq_manager,
+        )
+    )
 
     return application
 

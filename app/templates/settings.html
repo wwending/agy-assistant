@@ -104,7 +104,8 @@
 
   <section class="panel settings-card" aria-labelledby="settings-overview-heading">
     <div class="panel-header">
-      <h2 class="panel-title" id="settings-overview-heading">系统运行概览（只读）</h2>
+      <h2 class="panel-title" id="settings-overview-heading">系统运行概览</h2>
+      <a class="btn btn-secondary btn-sm" href="/settings/qq">配置与配对 QQ 通道</a>
     </div>
     <dl class="overview-grid">
       <div class="overview-item">
@@ -121,6 +122,16 @@
           {% else %}
             <span class="status-badge status-pending">仅网页端</span>
           {% endif %}
+        </dd>
+      </div>
+      <div class="overview-item">
+        <dt class="overview-label">QQ 通道实时状态</dt>
+        <dd class="overview-value">
+          <span class="status-badge {{ qq_state_class }}">{{ qq_state_label }}</span>
+          {% if qq_sandbox %}
+          <span class="status-badge status-warning">沙箱</span>
+          {% endif %}
+          <span class="field-hint">{{ qq_source_label }}</span>
         </dd>
       </div>
       <div class="overview-item">

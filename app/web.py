@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import hashlib
 import hmac
 import json
 import logging
 import math
 import re
+import secrets
 import subprocess
 import sys
 import time
@@ -20,6 +22,8 @@ from fastapi.templating import Jinja2Templates
 from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
 from pydantic import BaseModel, Field
 
+from app.channels.qq.manager import QQChannelManager
+from app.channels.qq.onboarding import QQOnboardingError
 from app.config import Settings
 from app.mcp_server import verify_mcp_bearer_token
 from app.service import ArticleService
@@ -30,6 +34,7 @@ logger = logging.getLogger(__name__)
 SESSION_COOKIE_NAME = "kb_session"
 SESSION_MAX_AGE_SECONDS = 60 * 60 * 24 * 30  # 30 days
 RECOVERY_WINDOW_SECONDS = 60 * 10  # 10 minutes
+CSRF_MAX_AGE_SECONDS = 60 * 60 * 24  # 24 hours
 TEMPLATES_DIR = Path(__file__).resolve().parent / "templates"
 
 _SCRIPT_TAG_RE = re.compile(r"<\s*script\b[^>]*>.*?<\s*/\s*script\s*>", re.IGNORECASE | re.DOTALL)
@@ -66,6 +71,108 @@ def _make_serializer(settings: Settings) -> URLSafeTimedSerializer:
     return URLSafeTimedSerializer(settings.session_secret, salt="wechat-kb-session")
 
 
+def _make_csrf_serializer(settings: Settings) -> URLSafeTimedSerializer:
+    return URLSafeTimedSerializer(settings.session_secret, salt="qq-settings-csrf")
+
+
+def _session_csrf_binding(request: Request) -> str:
+    raw_cookie = request.cookies.get(SESSION_COOKIE_NAME, "")
+    return hashlib.sha256(raw_cookie.encode("utf-8")).hexdigest()[:32]
+
+
+def _create_csrf_token(
+    request: Request,
+    settings: Settings,
+    *,
+    session_version: int,
+) -> str:
+    serializer = _make_csrf_serializer(settings)
+    return serializer.dumps(
+        {
+            "sv": int(session_version),
+            "sb": _session_csrf_binding(request),
+            "n": secrets.token_hex(8),
+        }
+    )
+
+
+def _verify_csrf_token(
+    request: Request,
+    settings: Settings,
+    *,
+    session_version: int,
+    token: str | None,
+) -> bool:
+    cleaned = (token or "").strip()
+    if not cleaned:
+        return False
+    serializer = _make_csrf_serializer(settings)
+    try:
+        data = serializer.loads(cleaned, max_age=CSRF_MAX_AGE_SECONDS)
+    except (BadSignature, SignatureExpired):
+        return False
+    if not isinstance(data, dict):
+        return False
+    if data.get("sv") != int(session_version):
+        return False
+    expected = _session_csrf_binding(request)
+    actual = str(data.get("sb") or "")
+    return bool(actual) and hmac.compare_digest(actual, expected)
+
+
+def _parse_bool_flag(value: str | None) -> bool:
+    return str(value or "").strip().lower() in {"1", "true", "on", "yes"}
+
+
+async def _extract_api_csrf_token(request: Request) -> str:
+    header_token = (request.headers.get("x-csrf-token") or "").strip()
+    if header_token:
+        return header_token
+    content_type = (request.headers.get("content-type") or "").lower()
+    if "application/json" in content_type:
+        try:
+            body = await request.json()
+        except Exception:
+            body = None
+        if isinstance(body, dict):
+            raw = body.get("csrf_token")
+            if isinstance(raw, str):
+                return raw.strip()
+    elif (
+        "application/x-www-form-urlencoded" in content_type or "multipart/form-data" in content_type
+    ):
+        try:
+            form = await request.form()
+        except Exception:
+            form = None
+        if form is not None:
+            raw = form.get("csrf_token")
+            if isinstance(raw, str):
+                return raw.strip()
+    return ""
+
+
+def _qq_state_badge(qq_status: dict[str, Any] | None) -> tuple[str, str]:
+    if not qq_status:
+        return ("未配置", "status-pending")
+    cfg = qq_status.get("config") or {}
+    gw = qq_status.get("gateway") or {}
+    state = str(gw.get("state") or "stopped")
+    if state == "connected":
+        return ("已连接", "status-enriched")
+    if state == "connecting":
+        return ("连接中", "status-warning")
+    if state == "reconnecting":
+        return ("重连中", "status-warning")
+    if state == "error":
+        return ("连接异常", "status-failed")
+    if not cfg.get("configured"):
+        return ("未配置", "status-pending")
+    if not cfg.get("enabled"):
+        return ("已停用", "status-pending")
+    return ("已停止", "status-pending")
+
+
 def _create_session_token(
     settings: Settings,
     *,
@@ -73,7 +180,12 @@ def _create_session_token(
     recovery_until: int | None = None,
 ) -> str:
     serializer = _make_serializer(settings)
-    payload: dict[str, Any] = {"auth": True, "v": 2, "sv": int(session_version)}
+    payload: dict[str, Any] = {
+        "auth": True,
+        "v": 2,
+        "sv": int(session_version),
+        "sid": secrets.token_hex(8),
+    }
     if recovery_until is not None:
         payload["recovery_until"] = int(recovery_until)
     return serializer.dumps(payload)
@@ -193,6 +305,7 @@ def create_web_router(
     settings: Settings,
     service: ArticleService,
     web_auth: WebAuthStore | None = None,
+    qq_manager: QQChannelManager | None = None,
 ) -> APIRouter:
     router = APIRouter()
     storage = service.storage
@@ -201,6 +314,12 @@ def create_web_router(
         auth_store.init_db()
     templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
     templates.env.filters["short_time"] = _format_timestamp
+
+    def _resolve_qq_manager(request: Request) -> QQChannelManager | None:
+        if qq_manager is not None:
+            return qq_manager
+        candidate = getattr(request.app.state, "qq_manager", None)
+        return candidate if isinstance(candidate, QQChannelManager) else None
 
     def _sidebar_context(session_payload: dict[str, Any] | None = None) -> dict[str, Any]:
         accounts = storage.list_official_accounts()
@@ -231,7 +350,23 @@ def create_web_router(
             or "agy"
         )
         telegram_enabled = bool((settings.telegram_bot_token or "").strip())
-        qq_enabled = settings.qq_bot_configured
+        manager = _resolve_qq_manager(request)
+        qq_status = manager.get_status_view() if manager is not None else None
+        if qq_status is not None:
+            qq_cfg = qq_status["config"]
+            qq_configured = bool(qq_cfg["configured"])
+            qq_enabled = bool(qq_cfg["enabled"] and qq_cfg["configured"])
+            qq_sandbox = bool(qq_cfg["sandbox"])
+            qq_source = str(qq_cfg["source"])
+            qq_state_label, qq_state_class = _qq_state_badge(qq_status)
+        else:
+            qq_configured = settings.qq_bot_configured
+            qq_enabled = settings.qq_bot_configured
+            qq_sandbox = settings.qq_bot_sandbox
+            qq_source = "env"
+            qq_state_label = "已配置" if qq_configured else "未配置"
+            qq_state_class = "status-enriched" if qq_configured else "status-pending"
+
         enabled_channels: list[str] = []
         if telegram_enabled:
             enabled_channels.append("Telegram")
@@ -247,6 +382,13 @@ def create_web_router(
             "ai_backend_name": str(ai_backend),
             "telegram_enabled": telegram_enabled,
             "qq_enabled": qq_enabled,
+            "qq_configured": qq_configured,
+            "qq_sandbox": qq_sandbox,
+            "qq_source": qq_source,
+            "qq_source_label": "SQLite 运行时配置" if qq_source == "sqlite" else ".env 初始配置",
+            "qq_state_label": qq_state_label,
+            "qq_state_class": qq_state_class,
+            "qq_status": qq_status,
             "enabled_channels": enabled_channels,
             "accounts_count": len(sidebar["sidebar_accounts"]),
         }
@@ -488,6 +630,434 @@ def create_web_router(
             recovery_until=recovery_until,
         )
         return resp
+
+    @router.get("/settings/qq", response_class=HTMLResponse)
+    async def settings_qq_page(
+        request: Request,
+        saved: str | None = Query(default=None),
+        reset: str | None = Query(default=None),
+        reconnected: str | None = Query(default=None),
+        toggled: str | None = Query(default=None),
+        approved: str | None = Query(default=None),
+        removed: str | None = Query(default=None),
+        error: str | None = Query(default=None),
+    ) -> Response:
+        payload = _read_session_payload(request, settings, auth_store)
+        if payload is None:
+            return _login_redirect(request)
+
+        manager = _resolve_qq_manager(request)
+        if manager is None:
+            raise HTTPException(status_code=503, detail="QQ channel manager unavailable")
+
+        qq_status = manager.get_status_view()
+        state_label, state_class = _qq_state_badge(qq_status)
+        csrf_token = _create_csrf_token(
+            request,
+            settings,
+            session_version=int(payload["sv"]),
+        )
+
+        notice_text: str | None = None
+        if saved:
+            notice_text = "QQ 通道配置已加密保存到 SQLite 并完成热重载。"
+        elif reset:
+            notice_text = "已清除 SQLite 覆盖配置并恢复为 .env 初始默认配置。"
+        elif reconnected:
+            notice_text = "已触发 QQ 网关重新连接。"
+        elif toggled:
+            notice_text = (
+                "已启用 QQ 通道并触发连接。"
+                if qq_status["config"]["enabled"]
+                else "已停用 QQ 通道并断开网关连接。"
+            )
+        elif approved:
+            notice_text = "已将该单聊 OpenID 加入白名单，立即生效。"
+        elif removed:
+            notice_text = "已从单聊白名单移除该 OpenID，立即生效。"
+
+        return templates.TemplateResponse(
+            request=request,
+            name="settings_qq.html",
+            context={
+                **_sidebar_context(payload),
+                "active_nav": "settings",
+                "qq_status": qq_status,
+                "qq_state_label": state_label,
+                "qq_state_class": state_class,
+                "csrf_token": csrf_token,
+                "notice_text": notice_text,
+                "error_text": (error or "").strip() or None,
+            },
+        )
+
+    @router.get("/api/settings/qq/status")
+    async def api_settings_qq_status(request: Request) -> JSONResponse:
+        payload = _read_session_payload(request, settings, auth_store)
+        if payload is None:
+            return JSONResponse({"error": "unauthorized"}, status_code=401)
+        manager = _resolve_qq_manager(request)
+        if manager is None:
+            return JSONResponse({"error": "qq_manager_unavailable"}, status_code=503)
+        return JSONResponse(manager.get_status_view(), status_code=200)
+
+    @router.post("/settings/qq/config")
+    async def settings_qq_save_config(
+        request: Request,
+        app_id: str = Form(""),
+        app_secret: str = Form(""),
+        sandbox: str = Form(""),
+        enabled: str = Form(""),
+        allow_outbound_urls: str = Form(""),
+        enable_markdown: str = Form(""),
+        csrf_token: str = Form(""),
+    ) -> Response:
+        payload = _read_session_payload(request, settings, auth_store)
+        if payload is None:
+            return _login_redirect(request)
+
+        token = csrf_token.strip() or (request.headers.get("x-csrf-token") or "").strip()
+        if not _verify_csrf_token(
+            request, settings, session_version=int(payload["sv"]), token=token
+        ):
+            return HTMLResponse("CSRF 校验失败，请返回并刷新页面后重试。", status_code=403)
+
+        manager = _resolve_qq_manager(request)
+        if manager is None:
+            raise HTTPException(status_code=503, detail="QQ channel manager unavailable")
+
+        try:
+            await manager.save_manual_config(
+                app_id=app_id.strip(),
+                app_secret=app_secret.strip() or None,
+                sandbox=_parse_bool_flag(sandbox),
+                enabled=_parse_bool_flag(enabled),
+                allow_outbound_urls=_parse_bool_flag(allow_outbound_urls),
+                enable_markdown=_parse_bool_flag(enable_markdown),
+            )
+        except Exception as exc:
+            logger.warning("Failed to save manual QQ config (%s)", type(exc).__name__)
+            return RedirectResponse(
+                url=f"/settings/qq?error={quote('保存或重载 QQ 配置失败，请检查凭证与状态后重试。')}",
+                status_code=303,
+            )
+        return RedirectResponse(url="/settings/qq?saved=1", status_code=303)
+
+    @router.post("/settings/qq/reset")
+    async def settings_qq_reset(
+        request: Request,
+        csrf_token: str = Form(""),
+    ) -> Response:
+        payload = _read_session_payload(request, settings, auth_store)
+        if payload is None:
+            return _login_redirect(request)
+
+        token = csrf_token.strip() or (request.headers.get("x-csrf-token") or "").strip()
+        if not _verify_csrf_token(
+            request, settings, session_version=int(payload["sv"]), token=token
+        ):
+            return HTMLResponse("CSRF 校验失败，请返回并刷新页面后重试。", status_code=403)
+
+        manager = _resolve_qq_manager(request)
+        if manager is None:
+            raise HTTPException(status_code=503, detail="QQ channel manager unavailable")
+
+        try:
+            await manager.reset_to_env()
+        except Exception as exc:
+            logger.warning("Failed to reset QQ config to env (%s)", type(exc).__name__)
+            return RedirectResponse(
+                url=f"/settings/qq?error={quote('恢复默认配置失败，请稍后重试。')}",
+                status_code=303,
+            )
+        return RedirectResponse(url="/settings/qq?reset=1", status_code=303)
+
+    @router.post("/settings/qq/reconnect")
+    async def settings_qq_reconnect(
+        request: Request,
+        csrf_token: str = Form(""),
+    ) -> Response:
+        payload = _read_session_payload(request, settings, auth_store)
+        if payload is None:
+            return _login_redirect(request)
+
+        token = csrf_token.strip() or (request.headers.get("x-csrf-token") or "").strip()
+        if not _verify_csrf_token(
+            request, settings, session_version=int(payload["sv"]), token=token
+        ):
+            return HTMLResponse("CSRF 校验失败，请返回并刷新页面后重试。", status_code=403)
+
+        manager = _resolve_qq_manager(request)
+        if manager is None:
+            raise HTTPException(status_code=503, detail="QQ channel manager unavailable")
+
+        try:
+            await manager.reconnect()
+        except Exception as exc:
+            logger.warning("Failed to reconnect QQ channel (%s)", type(exc).__name__)
+            return RedirectResponse(
+                url=f"/settings/qq?error={quote('重连 QQ 网关失败，请检查状态详情。')}",
+                status_code=303,
+            )
+        return RedirectResponse(url="/settings/qq?reconnected=1", status_code=303)
+
+    @router.post("/settings/qq/toggle")
+    async def settings_qq_toggle(
+        request: Request,
+        enabled: str = Form("0"),
+        csrf_token: str = Form(""),
+    ) -> Response:
+        payload = _read_session_payload(request, settings, auth_store)
+        if payload is None:
+            return _login_redirect(request)
+
+        token = csrf_token.strip() or (request.headers.get("x-csrf-token") or "").strip()
+        if not _verify_csrf_token(
+            request, settings, session_version=int(payload["sv"]), token=token
+        ):
+            return HTMLResponse("CSRF 校验失败，请返回并刷新页面后重试。", status_code=403)
+
+        manager = _resolve_qq_manager(request)
+        if manager is None:
+            raise HTTPException(status_code=503, detail="QQ channel manager unavailable")
+
+        try:
+            await manager.set_enabled(_parse_bool_flag(enabled))
+        except Exception as exc:
+            logger.warning("Failed to toggle QQ channel (%s)", type(exc).__name__)
+            return RedirectResponse(
+                url=f"/settings/qq?error={quote('切换 QQ 通道启停状态失败。')}",
+                status_code=303,
+            )
+        return RedirectResponse(url="/settings/qq?toggled=1", status_code=303)
+
+    @router.post("/api/settings/qq/qr-bind/start")
+    async def api_settings_qq_qr_bind_start(request: Request) -> JSONResponse:
+        payload = _read_session_payload(request, settings, auth_store)
+        if payload is None:
+            return JSONResponse({"error": "unauthorized"}, status_code=401)
+
+        token = await _extract_api_csrf_token(request)
+        if not _verify_csrf_token(
+            request, settings, session_version=int(payload["sv"]), token=token
+        ):
+            return JSONResponse(
+                {"error": "invalid_csrf_token", "detail": "CSRF 校验失败，请刷新页面后重试。"},
+                status_code=403,
+            )
+
+        manager = _resolve_qq_manager(request)
+        if manager is None:
+            return JSONResponse({"error": "qq_manager_unavailable"}, status_code=503)
+
+        try:
+            task = await manager.start_qr_onboarding()
+        except QQOnboardingError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=502)
+        except Exception as exc:
+            logger.warning("Unexpected QR onboarding start failure (%s)", type(exc).__name__)
+            return JSONResponse(
+                {"error": "创建腾讯官方扫码绑定任务失败，请稍后重试或改用下方手工配置。"},
+                status_code=502,
+            )
+
+        return JSONResponse(
+            {
+                "task_id": task.task_id,
+                "connect_url": task.connect_url,
+                "qr_svg": task.qr_svg,
+                "expires_at": task.expires_at,
+            },
+            status_code=200,
+        )
+
+    @router.get("/api/settings/qq/qr-bind/poll")
+    async def api_settings_qq_qr_bind_poll(
+        request: Request,
+        task_id: str = Query(default=""),
+    ) -> JSONResponse:
+        payload = _read_session_payload(request, settings, auth_store)
+        if payload is None:
+            return JSONResponse({"error": "unauthorized"}, status_code=401)
+
+        manager = _resolve_qq_manager(request)
+        if manager is None:
+            return JSONResponse({"error": "qq_manager_unavailable"}, status_code=503)
+
+        try:
+            result = await manager.poll_qr_onboarding(task_id)
+        except QQOnboardingError as exc:
+            return JSONResponse(
+                {
+                    "status": "error",
+                    "app_id": None,
+                    "user_openid": None,
+                    "error": str(exc),
+                },
+                status_code=502,
+            )
+        except Exception as exc:
+            logger.warning("Unexpected QR onboarding poll failure (%s)", type(exc).__name__)
+            return JSONResponse(
+                {
+                    "status": "error",
+                    "app_id": None,
+                    "user_openid": None,
+                    "error": "查询腾讯官方扫码绑定状态失败，请稍后重试。",
+                },
+                status_code=502,
+            )
+
+        return JSONResponse(
+            {
+                "status": result.status,
+                "app_id": result.bot_appid,
+                "user_openid": result.user_openid,
+                "error": result.message,
+            },
+            status_code=200,
+        )
+
+    @router.post("/api/settings/qq/pairing/start")
+    async def api_settings_qq_pairing_start(request: Request) -> JSONResponse:
+        payload = _read_session_payload(request, settings, auth_store)
+        if payload is None:
+            return JSONResponse({"error": "unauthorized"}, status_code=401)
+
+        token = await _extract_api_csrf_token(request)
+        if not _verify_csrf_token(
+            request, settings, session_version=int(payload["sv"]), token=token
+        ):
+            return JSONResponse(
+                {"error": "invalid_csrf_token", "detail": "CSRF 校验失败，请刷新页面后重试。"},
+                status_code=403,
+            )
+
+        manager = _resolve_qq_manager(request)
+        if manager is None:
+            return JSONResponse({"error": "qq_manager_unavailable"}, status_code=503)
+
+        session = await manager.start_pairing_session()
+        return JSONResponse(
+            {
+                "code": session.code,
+                "expires_at": session.expires_at,
+                "share_url": session.share_url,
+                "qr_svg": session.qr_svg,
+            },
+            status_code=200,
+        )
+
+    @router.post("/api/settings/qq/pairing/cancel")
+    async def api_settings_qq_pairing_cancel(request: Request) -> JSONResponse:
+        payload = _read_session_payload(request, settings, auth_store)
+        if payload is None:
+            return JSONResponse({"error": "unauthorized"}, status_code=401)
+
+        token = await _extract_api_csrf_token(request)
+        if not _verify_csrf_token(
+            request, settings, session_version=int(payload["sv"]), token=token
+        ):
+            return JSONResponse(
+                {"error": "invalid_csrf_token", "detail": "CSRF 校验失败，请刷新页面后重试。"},
+                status_code=403,
+            )
+
+        manager = _resolve_qq_manager(request)
+        if manager is None:
+            return JSONResponse({"error": "qq_manager_unavailable"}, status_code=503)
+
+        await manager.cancel_pairing_session()
+        return JSONResponse({"ok": True}, status_code=200)
+
+    @router.post("/settings/qq/allowlist/approve")
+    async def settings_qq_allowlist_approve(
+        request: Request,
+        openid: str = Form(""),
+        kind: str = Form("c2c"),
+        csrf_token: str = Form(""),
+    ) -> Response:
+        payload = _read_session_payload(request, settings, auth_store)
+        if payload is None:
+            return _login_redirect(request)
+
+        token = csrf_token.strip() or (request.headers.get("x-csrf-token") or "").strip()
+        if not _verify_csrf_token(
+            request, settings, session_version=int(payload["sv"]), token=token
+        ):
+            return HTMLResponse("CSRF 校验失败，请返回并刷新页面后重试。", status_code=403)
+
+        manager = _resolve_qq_manager(request)
+        if manager is None:
+            raise HTTPException(status_code=503, detail="QQ channel manager unavailable")
+
+        cleaned_openid = openid.strip()
+        cleaned_kind = kind.strip().lower()
+        if cleaned_kind != "c2c":
+            return RedirectResponse(
+                url=f"/settings/qq?error={quote('群聊 OpenID 暂不支持自动加入单聊白名单。')}",
+                status_code=303,
+            )
+        if not cleaned_openid:
+            return RedirectResponse(
+                url=f"/settings/qq?error={quote('OpenID 不能为空。')}",
+                status_code=303,
+            )
+
+        blocked = manager.pairing.list_blocked_attempts()
+        is_group_only = any(
+            item.openid == cleaned_openid and item.kind == "group" for item in blocked
+        ) and not any(item.openid == cleaned_openid and item.kind == "c2c" for item in blocked)
+        if is_group_only:
+            return RedirectResponse(
+                url=f"/settings/qq?error={quote('群聊 OpenID 暂不支持自动加入单聊白名单。')}",
+                status_code=303,
+            )
+
+        try:
+            await manager.approve_c2c_openid(cleaned_openid)
+        except ValueError as exc:
+            return RedirectResponse(
+                url=f"/settings/qq?error={quote(str(exc))}",
+                status_code=303,
+            )
+        return RedirectResponse(url="/settings/qq?approved=1", status_code=303)
+
+    @router.post("/settings/qq/allowlist/remove")
+    async def settings_qq_allowlist_remove(
+        request: Request,
+        openid: str = Form(""),
+        csrf_token: str = Form(""),
+    ) -> Response:
+        payload = _read_session_payload(request, settings, auth_store)
+        if payload is None:
+            return _login_redirect(request)
+
+        token = csrf_token.strip() or (request.headers.get("x-csrf-token") or "").strip()
+        if not _verify_csrf_token(
+            request, settings, session_version=int(payload["sv"]), token=token
+        ):
+            return HTMLResponse("CSRF 校验失败，请返回并刷新页面后重试。", status_code=403)
+
+        manager = _resolve_qq_manager(request)
+        if manager is None:
+            raise HTTPException(status_code=503, detail="QQ channel manager unavailable")
+
+        cleaned_openid = openid.strip()
+        if not cleaned_openid:
+            return RedirectResponse(
+                url=f"/settings/qq?error={quote('OpenID 不能为空。')}",
+                status_code=303,
+            )
+
+        try:
+            await manager.remove_c2c_openid(cleaned_openid)
+        except ValueError as exc:
+            return RedirectResponse(
+                url=f"/settings/qq?error={quote(str(exc))}",
+                status_code=303,
+            )
+        return RedirectResponse(url="/settings/qq?removed=1", status_code=303)
 
     @router.post("/api/capture")
     async def api_capture(request: Request, body: CaptureAPIRequest) -> JSONResponse:
