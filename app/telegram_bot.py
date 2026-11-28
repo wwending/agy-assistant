@@ -15,8 +15,13 @@ from typing import TYPE_CHECKING, Any
 
 import httpx
 
+from app.channels.base import InboundMessage, OutboundMessage, make_session_key
+from app.channels.registry import ChannelRegistry
+from app.channels.router import parse_command
+from app.channels.telegram import TelegramChannel
 from app.config import Settings
 from app.models import ArticleDetail
+from app.plugins import PluginContext, PluginManager, PluginResult
 from app.service import ArticleService
 
 if TYPE_CHECKING:
@@ -433,12 +438,17 @@ class TelegramBot:
         agy_runner: AgyRunner | None = None,
         scheduler: ProactiveScheduler | None = None,
         client: httpx.AsyncClient | None = None,
+        *,
+        plugin_manager: PluginManager | None = None,
+        plugin_context: PluginContext | None = None,
     ) -> None:
         self.settings = settings
         self.service = service
         self.storage = service.storage
         self.agy_runner = agy_runner
         self.scheduler = scheduler
+        self.plugin_manager = plugin_manager
+        self.plugin_context = plugin_context
         self._external_client = client
         self._client: httpx.AsyncClient | None = client
         self._poll_task: asyncio.Task[None] | None = None
@@ -608,19 +618,23 @@ class TelegramBot:
             payload["text"] = text
         await self._api_call("answerCallbackQuery", payload)
 
-    async def send_proactive_message(self, chat_id: int, text: str) -> None:
+    async def send_proactive_message(self, chat_id: int, text: str) -> bool:
         """Render Markdown to Telegram HTML and send in clean <=3900-char chunks."""
         cleaned = (text or "").strip()
         if not cleaned:
-            return
+            return False
         chunks = _render_markdown_chunks_for_telegram(cleaned, max_chunk_len=DEFAULT_CHUNK_LEN)
+        delivered = False
         for chunk_html, chunk_plain in chunks:
-            await self.send_message(
+            sent_id = await self.send_message(
                 chat_id,
                 chunk_html,
                 parse_mode="HTML",
                 fallback_plain_text=chunk_plain,
             )
+            # A partially delivered message should stay on the bound channel.
+            delivered = delivered or sent_id is not None
+        return delivered
 
     async def start(self) -> None:
         if not self.is_configured:
@@ -741,6 +755,23 @@ class TelegramBot:
         if not text and not entities and not has_media:
             return
 
+        if self.plugin_manager is not None:
+            reply_id = (message.get("reply_to_message") or {}).get("message_id")
+            inbound = InboundMessage(
+                channel="telegram",
+                session_key=make_session_key("telegram", chat_id),
+                sender_id=str(user_id),
+                chat_id=str(chat_id),
+                chat_type="private" if chat.get("type", "private") == "private" else "group",
+                text=text,
+                message_id=str(msg_id),
+                reply_to_message_id=str(reply_id) if isinstance(reply_id, int) else None,
+                urls=extract_urls(text, entities),
+                raw=message,
+            )
+            if await self._dispatch_plugins(inbound, has_media=has_media):
+                return
+
         # Route 2 & 3: Explicit Bot Commands (including `/note`, KB commands, and Assistant commands).
         if not has_media and text.startswith("/"):
             cmd = text.split(None, 1)[0].split("@", 1)[0].lower()
@@ -785,6 +816,41 @@ class TelegramBot:
             text=text,
             message=message,
         )
+
+    async def _dispatch_plugins(self, inbound: InboundMessage, *, has_media: bool) -> bool:
+        manager = self.plugin_manager
+        if manager is None:
+            return False
+        ctx = self.plugin_context or PluginContext(
+            self.settings, ChannelRegistry(), self.service, self.agy_runner, self.scheduler
+        )
+        command = None if has_media else parse_command(inbound.text)
+        if command is not None:
+            cmd, arg = command
+            result = await manager.dispatch_command(cmd[1:], arg, inbound, ctx)
+            if await self._handle_plugin_result(inbound, result):
+                return True
+
+        result = await manager.dispatch_message(inbound, ctx)
+        return await self._handle_plugin_result(inbound, result)
+
+    async def _handle_plugin_result(
+        self, inbound: InboundMessage, result: PluginResult | None
+    ) -> bool:
+        if result is None or not result.handled:
+            return False
+        reply = result.reply
+        text = reply.text if reply is not None else result.reply_text
+        if text:
+            await TelegramChannel(self).send_message(
+                OutboundMessage(
+                    session_key=inbound.session_key,
+                    text=text,
+                    reply_to_message_id=inbound.message_id,
+                    parse_mode=reply.parse_mode if reply is not None else None,
+                )
+            )
+        return result.stop_propagation
 
     async def _download_telegram_media(
         self, message: dict[str, Any], user_msg_id: int
@@ -1867,8 +1933,10 @@ class TelegramBot:
                         chat_id,
                         f"✅ 任务「{html.escape(job.name)}」已执行完毕（无需要推送的新内容）。",
                     )
-                elif self.scheduler.notify_callback is None:
-                    # Scheduler wasn't wired with notify_callback; deliver output directly.
+                elif (
+                    self.scheduler.notify_callback is None
+                    and self.scheduler.notify_session_callback is None
+                ):
                     await self.send_proactive_message(chat_id, cleaned)
 
     def _format_recapture_card(self, article: ArticleDetail, web_url: str) -> str:

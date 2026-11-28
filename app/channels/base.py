@@ -23,8 +23,11 @@ _FENCE = re.compile(r"(?m)^ {0,3}(`{3,})([^`\n]*)(?:\n|$)")
 
 
 def normalize_session_key(key_or_chat_id: int | str, default_channel: str = "telegram") -> str:
+    """Canonicalize a legacy chat ID or a channel-qualified session key."""
     if isinstance(key_or_chat_id, bool):
-        raise TypeError("A boolean is not a session key")
+        raise ValueError("A boolean is not a session key")
+    if not isinstance(key_or_chat_id, (int, str)):
+        raise TypeError("Session key must be an integer or string")
     raw = str(key_or_chat_id).strip()
     if not raw:
         raise ValueError("Session key cannot be empty")
@@ -54,11 +57,17 @@ def parse_session_key(session_key: str) -> tuple[str, str | None, str]:
 
 
 def extract_legacy_telegram_chat_id(session_key: str) -> int | None:
-    try:
-        channel, _, target = parse_session_key(session_key)
-        return int(target) if channel == "telegram" else None
-    except (TypeError, ValueError):
+    """Extract a numeric Telegram chat ID, including a bare negative group ID."""
+    if not isinstance(session_key, str):
         return None
+    key = session_key.strip()
+    target = key.removeprefix("telegram:")
+    if re.fullmatch(r"-?\d+" if key != target else r"-\d+", target):
+        try:
+            return int(target)
+        except ValueError:
+            return None
+    return None
 
 
 @dataclass(frozen=True)

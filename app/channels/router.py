@@ -164,6 +164,7 @@ class AssistantRouter:
         settings: Settings,
         channel_registry: ChannelRegistry,
         plugin_manager: PluginManager | None = None,
+        plugin_context: PluginContext | None = None,
         service: ArticleServiceProtocol | None = None,
         agy_runner: RunnerProtocol | None = None,
         scheduler: SchedulerProtocol | None = None,
@@ -178,8 +179,10 @@ class AssistantRouter:
         self.scheduler = scheduler
         self.stream_edit_interval = stream_edit_interval
         self.stream_edit_min_delta = stream_edit_min_delta
-        self.plugin_context = PluginContext(
-            settings, channel_registry, service, agy_runner, scheduler, self
+        self.plugin_context = (
+            plugin_context
+            if plugin_context is not None
+            else PluginContext(settings, channel_registry, service, agy_runner, scheduler, self)
         )
 
     @staticmethod

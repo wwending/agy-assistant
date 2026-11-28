@@ -7,7 +7,6 @@ import inspect
 import json
 import logging
 import os
-import re
 import shutil
 import signal
 import sqlite3
@@ -21,6 +20,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from app.channels.base import extract_legacy_telegram_chat_id as extract_legacy_telegram_chat_id
+from app.channels.base import normalize_session_key as normalize_session_key
 from app.config import Settings
 
 logger = logging.getLogger(__name__)
@@ -86,30 +87,6 @@ _SUBPROCESS_STREAM_LIMIT = 4 * 1024 * 1024  # 4 MiB per NDJSON line
 
 def _utc_now_iso() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds")
-
-
-def normalize_session_key(key_or_chat_id: int | str, default_channel: str = "telegram") -> str:
-    """Canonicalize a legacy chat ID or a channel-qualified session key."""
-    if isinstance(key_or_chat_id, bool):
-        raise ValueError("session_key must not be a boolean")
-    if isinstance(key_or_chat_id, int):
-        return f"{default_channel}:{key_or_chat_id}"
-    if not isinstance(key_or_chat_id, str):
-        raise TypeError("session_key must be an integer or string")
-    raw = key_or_chat_id.strip()
-    if not raw:
-        raise ValueError("session_key must not be empty")
-    if re.fullmatch(r"-?\d+", raw) or ":" not in raw:
-        return f"{default_channel}:{raw}"
-    return raw
-
-
-def extract_legacy_telegram_chat_id(session_key: str) -> int | None:
-    """Return the numeric chat ID of a Telegram session, if present."""
-    channel, _, chat_id = session_key.strip().partition(":")
-    if channel == "telegram" and re.fullmatch(r"-?\d+", chat_id):
-        return int(chat_id)
-    return None
 
 
 @dataclass

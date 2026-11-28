@@ -17,12 +17,8 @@ from typing import Self, cast
 
 from pydantic import BaseModel, model_validator
 
-from app.agy_runner import (
-    AgyRunner,
-    extract_legacy_telegram_chat_id,
-    normalize_session_key,
-    resolve_model_name,
-)
+from app.agy_runner import AgyRunner, resolve_model_name
+from app.channels.base import extract_legacy_telegram_chat_id, normalize_session_key
 from app.config import Settings
 
 logger = logging.getLogger(__name__)
@@ -400,8 +396,8 @@ class ProactiveScheduler:
         self,
         settings: Settings,
         runner: AgyRunner,
-        notify_callback: Callable[[int, str], Awaitable[None]]
-        | Callable[[str, str], Awaitable[None]]
+        notify_callback: Callable[[int, str], Awaitable[bool | None]]
+        | Callable[[str, str], Awaitable[bool | None]]
         | None = None,
         poll_interval_seconds: float = 15.0,
         *,
@@ -800,13 +796,15 @@ class ProactiveScheduler:
         )
         legacy_chat_id = extract_legacy_telegram_chat_id(job.target_session_key)
         if not session_aware and legacy_chat_id is not None:
-            await cast(Callable[[int, str], Awaitable[None]], callback)(legacy_chat_id, output)
+            await cast(Callable[[int, str], Awaitable[bool | None]], callback)(
+                legacy_chat_id, output
+            )
         elif not session_aware and annotation in (int, "int"):
             logger.warning(
                 "Skipping Telegram callback for job %s targeting %s", job.id, job.target_session_key
             )
         else:
-            await cast(Callable[[str, str], Awaitable[None]], callback)(
+            await cast(Callable[[str, str], Awaitable[bool | None]], callback)(
                 job.target_session_key, output
             )
 

@@ -27,6 +27,7 @@ from .router import (
     parse_command,
     sanitize_assistant_prompt,
 )
+from .telegram import TelegramChannel
 
 __all__ = [
     "ArticleServiceProtocol",
@@ -40,6 +41,7 @@ __all__ = [
     "OutboundMessage",
     "RunnerProtocol",
     "SchedulerProtocol",
+    "TelegramChannel",
     "extract_legacy_telegram_chat_id",
     "extract_urls",
     "is_pure_url_message",
