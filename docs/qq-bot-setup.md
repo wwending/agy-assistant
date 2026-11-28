@@ -21,6 +21,7 @@
 - 群聊默认关闭。若确有需要，在管理台开放群聊场景及 `GROUP_AT_MESSAGE_CREATE`，设置 `QQ_ALLOW_GROUP_CHAT=true`，并将事件中的 `group_openid` 填入 `ALLOWED_QQ_GROUP_OPENIDS`。群白名单为空时拒绝所有群消息。用户白名单有值时，群成员事件中的 `author.member_openid` 也必须在其中。用户白名单为空时，白名单群内任何成员都可通过 @ 触发机器人。
 - 群会话按群共享，群成员可见回复。私人助手建议保持默认的单聊模式，避免把个人信息发到群里。
 - `QQ_ALLOW_OUTBOUND_URLS` 默认是 `false`。外发链接会自动变为不可点击的文本，例如 `https://example.com/article` 会显示为 `example[.]com/article`。只有在机器人获准发送链接且你希望保留可点击链接时，才将该值设为 `true`。
+- `QQ_ENABLE_MARKDOWN` 默认是 `false`，此时出站消息会自动将 Markdown 语法转为整洁的纯文本。若你的机器人已开通 QQ 原生 Markdown 权限，可设为 `true` 使用 `msg_type=2` 原生渲染；若个别消息或环境不支持原生 Markdown，应用会自动降级为纯文本重发。
 
 ## 4. 配置主动任务投递
 

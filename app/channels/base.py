@@ -20,6 +20,25 @@ _MARKDOWN_LINK = re.compile(
 _URL_AUTHORITY = re.compile(r"https?://([^/?#\s<>\"'(),。；，！？」』）]+)", re.IGNORECASE)
 _DOMAIN_LABEL = re.compile(r"(?:[\w-]+\.)+[a-z][a-z0-9-]*(?::\d+)?", re.IGNORECASE)
 _FENCE = re.compile(r"(?m)^ {0,3}(`{3,})([^`\n]*)(?:\n|$)")
+_FENCED_BLOCK = re.compile(r"(?m)^ {0,3}(`{3,})([^\n`]*)\n(.*?)^ {0,3}\1[ \t]*$", re.DOTALL)
+_INLINE_CODE = re.compile(r"`([^`\n]+)`")
+_MD_IMAGE = re.compile(r"!\[([^\]\n]*)\]\(([^)\n]+)\)")
+_MD_HEADING = re.compile(r"(?m)^[ \t]*#{1,6}[ \t]+(.+?)[ \t]*#*[ \t]*$")
+_MD_HR = re.compile(r"(?m)^[ \t]*([-*_])(?:[ \t]*\1){2,}[ \t]*$")
+_MD_BLOCKQUOTE = re.compile(r"(?m)^[ \t]*>[ \t]?(.*)$")
+_MD_TASK_CHECKED = re.compile(r"(?m)^([ \t]*)[-*+][ \t]+\[[xX]\][ \t]+")
+_MD_TASK_UNCHECKED = re.compile(r"(?m)^([ \t]*)[-*+][ \t]+\[ \][ \t]+")
+_MD_BULLET = re.compile(r"(?m)^([ \t]*)[-*+][ \t]+")
+_MD_TABLE_SEP = re.compile(
+    r"(?m)^[ \t]*\|?(?:[ \t]*:?-{3,}:?[ \t]*\|)+[ \t]*:?-{3,}:?[ \t]*\|?[ \t]*$"
+)
+_MD_TABLE_ROW = re.compile(r"(?m)^[ \t]*\|(.+)\|[ \t]*$")
+_MD_BOLD_ITALIC = re.compile(r"\*\*\*(?=\S)(.+?)(?<=\S)\*\*\*")
+_MD_BOLD_STAR = re.compile(r"\*\*(?=\S)(.+?)(?<=\S)\*\*")
+_MD_BOLD_UNDER = re.compile(r"(?<!\w)__(?=\S)(.+?)(?<=\S)__(?!\w)")
+_MD_STRIKE = re.compile(r"~~(?=\S)(.+?)(?<=\S)~~")
+_MD_ITALIC_STAR = re.compile(r"(?<!\*)\*(?=\S)([^*\n]+?)(?<=\S)\*(?!\*)")
+_MD_ITALIC_UNDER = re.compile(r"(?<!\w)_(?=\S)([^_\n]+?)(?<=\S)_(?!\w)")
 
 
 def normalize_session_key(key_or_chat_id: int | str, default_channel: str = "telegram") -> str:
@@ -134,6 +153,76 @@ def sanitize_outbound_urls(text: str) -> str:
     text = _MARKDOWN_LINK.sub(unlink, text)
     text = _URL_AUTHORITY.sub(_defang_url, text)
     return re.sub(r"https?://", "", text, flags=re.IGNORECASE)
+
+
+def markdown_to_plain_text(text: str) -> str:
+    """Convert Markdown markup into readable plain text for non-Markdown channels."""
+    if not text:
+        return ""
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+
+    fenced_blocks: list[str] = []
+
+    def _stash_fence(match: re.Match[str]) -> str:
+        lang = match.group(2).strip()
+        body = match.group(3).rstrip("\n")
+        rendered = f"[{lang}]\n{body}" if lang else body
+        token = f"\x00FENCE{len(fenced_blocks)}\x00"
+        fenced_blocks.append(rendered)
+        return token
+
+    text = _FENCED_BLOCK.sub(_stash_fence, text)
+
+    inline_codes: list[str] = []
+
+    def _stash_code(match: re.Match[str]) -> str:
+        token = f"\x00CODE{len(inline_codes)}\x00"
+        inline_codes.append(match.group(1))
+        return token
+
+    text = _INLINE_CODE.sub(_stash_code, text)
+
+    text = _MD_IMAGE.sub(lambda m: m.group(1).strip(), text)
+    text = _MARKDOWN_LINK.sub(
+        lambda m: (
+            m.group(2)
+            if m.group(1).strip() == m.group(2).strip()
+            else f"{m.group(1)} ({m.group(2)})"
+        ),
+        text,
+    )
+
+    def _format_heading(match: re.Match[str]) -> str:
+        heading = match.group(1).strip()
+        if heading.startswith("【") and heading.endswith("】"):
+            return heading
+        return f"【{heading}】"
+
+    text = _MD_HEADING.sub(_format_heading, text)
+    text = _MD_HR.sub("────────", text)
+    text = _MD_BLOCKQUOTE.sub(r"▎ \1", text)
+    text = _MD_TASK_CHECKED.sub(r"\1• [✓] ", text)
+    text = _MD_TASK_UNCHECKED.sub(r"\1• [ ] ", text)
+    text = _MD_BULLET.sub(r"\1• ", text)
+    text = _MD_TABLE_SEP.sub("", text)
+    text = _MD_TABLE_ROW.sub(
+        lambda m: " | ".join(cell.strip() for cell in m.group(1).split("|")),
+        text,
+    )
+
+    text = _MD_BOLD_ITALIC.sub(r"\1", text)
+    text = _MD_BOLD_STAR.sub(r"\1", text)
+    text = _MD_BOLD_UNDER.sub(r"\1", text)
+    text = _MD_STRIKE.sub(r"\1", text)
+    text = _MD_ITALIC_STAR.sub(r"\1", text)
+    text = _MD_ITALIC_UNDER.sub(r"\1", text)
+
+    for index, code in enumerate(inline_codes):
+        text = text.replace(f"\x00CODE{index}\x00", code)
+    for index, block in enumerate(fenced_blocks):
+        text = text.replace(f"\x00FENCE{index}\x00", block)
+
+    return re.sub(r"\n{3,}", "\n\n", text)
 
 
 def _chunk_end(text: str, start: int, limit: int) -> int:

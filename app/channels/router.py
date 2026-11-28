@@ -16,6 +16,7 @@ from .base import (
     Channel,
     InboundMessage,
     OutboundMessage,
+    markdown_to_plain_text,
     normalize_session_key,
     sanitize_outbound_urls,
     split_message_chunks,
@@ -187,7 +188,11 @@ class AssistantRouter:
 
     @staticmethod
     def _format_text(channel: Channel, text: str) -> str:
-        return text if channel.capabilities.allows_plain_urls else sanitize_outbound_urls(text)
+        if not channel.capabilities.allows_plain_urls:
+            text = sanitize_outbound_urls(text)
+        if not channel.capabilities.supports_markdown:
+            text = markdown_to_plain_text(text)
+        return text
 
     async def send_reply(
         self,

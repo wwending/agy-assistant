@@ -19,6 +19,7 @@ from app.channels import (
     extract_urls,
     is_pure_url_message,
     make_session_key,
+    markdown_to_plain_text,
     normalize_session_key,
     parse_command,
     parse_session_key,
@@ -131,6 +132,31 @@ def test_sanitize_urls_defangs_bare_hosts_created_by_unlinking():
         "example[.]com (example[.]com)"
     )
     assert sanitize_outbound_urls("(https://one.com)https://two.net") == "(one[.]com)two[.]net"
+
+
+def test_markdown_to_plain_text_strips_markup_and_preserves_code():
+    raw = (
+        "### 栖夏介绍\n\n"
+        "你好呀，我是**栖夏（Qixia）**，支持 `user_openid` 与 *斜体* 和 ~~删除线~~。\n\n"
+        "- **搭档**：看 [文档](https://example.com/doc)\n"
+        "- [x] 已完成\n"
+        "> 引用内容\n\n"
+        "```python\n"
+        "x = 2 * 3\n"
+        "```\n"
+    )
+    rendered = markdown_to_plain_text(raw)
+    assert "**" not in rendered
+    assert "###" not in rendered
+    assert "```" not in rendered
+    assert "【栖夏介绍】" in rendered
+    assert "我是栖夏（Qixia），支持 user_openid 与 斜体 和 删除线。" in rendered
+    assert "• 搭档：看 文档 (https://example.com/doc)" in rendered
+    assert "• [✓] 已完成" in rendered
+    assert "▎ 引用内容" in rendered
+    assert "[python]\nx = 2 * 3" in rendered
+    # Idempotent when applied again
+    assert markdown_to_plain_text(rendered) == rendered
 
 
 @pytest.mark.parametrize(

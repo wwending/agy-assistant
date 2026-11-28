@@ -34,6 +34,7 @@ class Settings(BaseSettings):
     qq_allow_group_chat: bool = False
     allowed_qq_group_openids: str = ""
     qq_allow_outbound_urls: bool = False
+    qq_enable_markdown: bool = False
     qq_gateway_intents: int = 1 << 25  # GROUP_AND_C2C_EVENT
     http_proxy: str = ""
     codex_bin: str = "/root/.local/bin/codex"
