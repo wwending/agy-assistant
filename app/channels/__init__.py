@@ -1,0 +1,53 @@
+"""Public API for messaging transports and Assistant routing."""
+
+from __future__ import annotations
+
+from .base import (
+    Channel,
+    ChannelCapabilities,
+    ChatType,
+    InboundMessage,
+    MediaAttachment,
+    OutboundMessage,
+    extract_legacy_telegram_chat_id,
+    make_session_key,
+    normalize_session_key,
+    parse_session_key,
+    sanitize_outbound_urls,
+    split_message_chunks,
+)
+from .registry import ChannelRegistry
+from .router import (
+    ArticleServiceProtocol,
+    AssistantRouter,
+    RunnerProtocol,
+    SchedulerProtocol,
+    extract_urls,
+    is_pure_url_message,
+    parse_command,
+    sanitize_assistant_prompt,
+)
+
+__all__ = [
+    "ArticleServiceProtocol",
+    "AssistantRouter",
+    "Channel",
+    "ChannelCapabilities",
+    "ChannelRegistry",
+    "ChatType",
+    "InboundMessage",
+    "MediaAttachment",
+    "OutboundMessage",
+    "RunnerProtocol",
+    "SchedulerProtocol",
+    "extract_legacy_telegram_chat_id",
+    "extract_urls",
+    "is_pure_url_message",
+    "make_session_key",
+    "normalize_session_key",
+    "parse_command",
+    "parse_session_key",
+    "sanitize_assistant_prompt",
+    "sanitize_outbound_urls",
+    "split_message_chunks",
+]
