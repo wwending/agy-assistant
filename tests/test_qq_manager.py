@@ -23,6 +23,7 @@ from app.channels.qq.onboarding import (
 )
 from app.channels.qq.pairing import QQPairingManager
 from app.channels.qq.runtime_store import QQRuntimeStore
+from app.channels.qq.sender import QQShareLink
 from app.channels.registry import ChannelRegistry
 from app.channels.router import AssistantRouter
 from app.config import Settings
@@ -96,11 +97,14 @@ class FakeQQChannel(Channel):
             sandbox=self.settings.qq_bot_sandbox,
         )
 
-    async def generate_share_url(self, callback_data: str | None = None) -> str:
+    async def generate_share_url(self, callback_data: str | None = None) -> QQShareLink:
         self.share_callbacks.append(callback_data)
         if self.share_url_error is not None:
             raise self.share_url_error
-        return f"https://qun.qq.com/qunpro/robot/share?cb={callback_data or ''}"
+        return QQShareLink(
+            f"https://qun.qq.com/qunpro/robot/share?cb={callback_data or ''}",
+            has_callback=bool(callback_data),
+        )
 
 
 def _make_settings(tmp_path: Path, **overrides: object) -> Settings:
@@ -263,6 +267,7 @@ async def test_manager_pairing_hooks_and_live_allowlist_without_restart(tmp_path
         tmp_path,
         qq_bot_app_id="1020001",
         qq_bot_app_secret="secret-abcd",
+        allowed_qq_user_openids="ENV_GROUP_MEMBER",
     )
     store = QQRuntimeStore(settings)
     registry = ChannelRegistry()
@@ -295,6 +300,7 @@ async def test_manager_pairing_hooks_and_live_allowlist_without_restart(tmp_path
     session1 = await manager.start_pairing_session()
     assert session1.share_url == f"https://qun.qq.com/qunpro/robot/share?cb={session1.code}"
     assert session1.qr_svg is not None and session1.qr_svg.startswith("<svg")
+    assert session1.can_pair_from_qr
     assert ch.share_callbacks[-1] == session1.code
 
     # Pairing via C2C code persists Allowlist & clears blocked attempt WITHOUT restarting gateway.
@@ -326,6 +332,12 @@ async def test_manager_pairing_hooks_and_live_allowlist_without_restart(tmp_path
     users, _, _ = ch.allowlist_provider()
     assert "PAIR_USER_1" not in users
     assert len(created) == 1
+
+    await manager.remove_c2c_openid("ENV_GROUP_MEMBER")
+    await manager.reload()
+    reloaded = created[-1]
+    assert "ENV_GROUP_MEMBER" not in reloaded.allowlist_provider()[0]
+    assert reloaded.settings.allowed_qq_users == {"ENV_GROUP_MEMBER"}
 
 
 async def test_manager_status_view_is_redacted_and_serialized(tmp_path: Path) -> None:

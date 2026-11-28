@@ -41,6 +41,7 @@ class PairingSession:
     expires_at: str
     share_url: str | None = None
     qr_svg: str | None = None
+    can_pair_from_qr: bool = False
 
 
 @dataclass(frozen=True)
@@ -107,6 +108,7 @@ class QQPairingManager:
         qr_svg: str | None = None,
         *,
         code: str | None = None,
+        can_pair_from_qr: bool = False,
     ) -> PairingSession:
         """Start a new single-use Pairing Session, replacing any previously active session."""
         if ttl_seconds <= 0:
@@ -120,6 +122,7 @@ class QQPairingManager:
             expires_at=_to_iso(expires_wall),
             share_url=(share_url or "").strip() or None,
             qr_svg=(qr_svg or "").strip() or None,
+            can_pair_from_qr=can_pair_from_qr,
         )
         with self._lock:
             self._active_session = session
@@ -148,7 +151,7 @@ class QQPairingManager:
             session = self._clear_if_expired_locked()
             if session is None:
                 return False
-            if not hmac.compare_digest(candidate, session.code):
+            if not candidate.isascii() or not hmac.compare_digest(candidate, session.code):
                 return False
             self._active_session = None
             self._active_expires_mono = 0.0
@@ -165,7 +168,7 @@ class QQPairingManager:
             session = self._clear_if_expired_locked()
             if session is None:
                 return False
-            if not hmac.compare_digest(candidate, session.code):
+            if not candidate.isascii() or not hmac.compare_digest(candidate, session.code):
                 return False
             self._active_session = None
             self._active_expires_mono = 0.0

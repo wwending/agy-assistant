@@ -121,13 +121,12 @@ class QQEffectiveConfig:
         return bool(self.app_id.strip() and self.app_secret.strip())
 
     def to_settings(self, base_settings: Settings) -> Settings:
-        """Return a Settings copy updated with this effective QQ Channel configuration."""
+        """Apply credentials and flags. The C2C allowlist is supplied separately at runtime."""
         return base_settings.model_copy(
             update={
                 "qq_bot_app_id": self.app_id,
                 "qq_bot_app_secret": self.app_secret,
                 "qq_bot_sandbox": self.sandbox,
-                "allowed_qq_user_openids": ",".join(self.allowed_user_openids),
                 "qq_allow_outbound_urls": self.allow_outbound_urls,
                 "qq_enable_markdown": self.enable_markdown,
             }

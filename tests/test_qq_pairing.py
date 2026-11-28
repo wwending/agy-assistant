@@ -42,6 +42,8 @@ def test_consume_code_formats_and_single_use() -> None:
     # Bare code, case-insensitive + whitespace
     s1 = mgr.start_session(code="AB23CD")
     assert mgr.consume_code("USER_A", "wrong") is False
+    assert mgr.consume_code("USER_A", "你好") is False
+    assert mgr.consume_code("USER_A", "/pair 你好") is False
     assert mgr.consume_code("USER_A", "/pairAB23CD") is False
     assert mgr.consume_code("USER_A", "/pair AB23CD extra") is False
     assert mgr.get_active_session() == s1  # failed attempts don't cancel session
@@ -70,6 +72,7 @@ def test_consume_friend_add_scene_param() -> None:
     assert mgr.consume_friend_add("USER_1", None) is False
     assert mgr.consume_friend_add("USER_1", "") is False
     assert mgr.consume_friend_add("USER_1", "WRONG1") is False
+    assert mgr.consume_friend_add("USER_1", "你好") is False
     assert mgr.get_active_session() is not None
 
     assert mgr.consume_friend_add("USER_1", " k9m2p4 ") is True

@@ -1,0 +1,45 @@
+{% if blocked_attempts %}
+<div class="qq-table-wrap">
+  <table class="qq-table">
+    <thead>
+      <tr>
+        <th>类型</th>
+        <th>OpenID</th>
+        <th>首次 / 最近时间</th>
+        <th>次数</th>
+        <th style="text-align:right;">操作</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for item in blocked_attempts %}
+      <tr>
+        <td>
+          {% if item.kind == 'c2c' %}
+          <span class="status-badge status-enriched">单聊 C2C</span>
+          {% else %}
+          <span class="status-badge status-pending">群聊 Group</span>
+          {% endif %}
+        </td>
+        <td><code class="qq-openid-code">{{ item.openid }}</code></td>
+        <td class="field-hint">{{ item.first_seen_at | short_time }} / {{ item.last_seen_at | short_time }}</td>
+        <td>{{ item.count }}</td>
+        <td style="text-align:right;">
+          {% if item.kind == 'c2c' %}
+          <form class="qq-inline-form" method="post" action="/settings/qq/allowlist/approve">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+            <input type="hidden" name="openid" value="{{ item.openid }}" />
+            <input type="hidden" name="kind" value="c2c" />
+            <button type="submit" class="btn btn-primary btn-sm">一键允许</button>
+          </form>
+          {% else %}
+          <span class="status-badge status-pending">只读（群聊暂不开放）</span>
+          {% endif %}
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% else %}
+<p class="field-hint">暂无未授权拦截记录。</p>
+{% endif %}

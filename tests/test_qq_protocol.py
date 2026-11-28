@@ -16,6 +16,7 @@ from app.channels import (
 )
 from app.channels.qq import QQGatewayStatus
 from app.channels.qq import gateway as qq_gateway_module
+from app.channels.qq.sender import QQShareLink
 
 API = "https://api.sgroup.qq.com"
 WSS = "wss://gateway.example"
@@ -740,8 +741,10 @@ async def test_sender_generate_url_link_primary_and_callback_limit(monkeypatch):
         await sender.aclose()
         await tokens.aclose()
 
-    assert url1 == "https://qun.qq.com/qunpro/robot/qunshare?k=primary"
-    assert url2 == "https://qun.qq.com/qunpro/robot/qunshare?k=top"
+    assert url1 == QQShareLink(
+        "https://qun.qq.com/qunpro/robot/qunshare?k=primary", has_callback=True
+    )
+    assert url2 == QQShareLink("https://qun.qq.com/qunpro/robot/qunshare?k=top")
     assert seen[0] == (
         "POST",
         "/v2/generate_url_link",
@@ -780,7 +783,9 @@ async def test_sender_generate_url_link_falls_back_to_users_me_and_errors_cleanl
             api_base_url=API,
             http_client=client,
         )
-        assert await sender.generate_url_link("CODE12") == "https://qun.qq.com/share/bot-1"
+        assert await sender.generate_url_link("CODE12") == QQShareLink(
+            "https://qun.qq.com/share/bot-1"
+        )
         mode = "fail"
         with pytest.raises(RuntimeError, match="share URL") as failure:
             await sender.generate_url_link("CODE12")
@@ -863,6 +868,8 @@ async def test_gateway_repeated_discovery_failure_ip_allowlist_and_recovery(capl
         if request.url.host == "bots.qq.com":
             return httpx.Response(200, json={"access_token": TOKEN, "expires_in": 7200})
         attempts += 1
+        if attempts == 2:
+            return httpx.Response(200, json={"url": "wss://[invalid"})
         if attempts <= 3:
             return httpx.Response(403, json={"code": 11298, "message": f"ip denied {SECRET}"})
         return httpx.Response(200, json={"url": WSS})
@@ -882,7 +889,9 @@ async def test_gateway_repeated_discovery_failure_ip_allowlist_and_recovery(capl
             assert "11298" in st1.last_error and "IP allowlist" in st1.last_error
 
             await harness.advance_backoff()
-            assert harness.gateway.status().state == "reconnecting"
+            st2 = harness.gateway.status()
+            assert st2.state == "reconnecting"
+            assert st2.last_error == "QQ gateway discovery returned an invalid WSS URL"
 
             await harness.advance_backoff()
             st3 = harness.gateway.status()

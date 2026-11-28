@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import re
 import time
@@ -26,7 +27,7 @@ from ..base import (
 from ..router import extract_urls
 from .auth import QQTokenManager
 from .gateway import QQGatewayClient, QQGatewayStatus, WebSocketConnector
-from .sender import QQMessageSender
+from .sender import QQMessageSender, QQShareLink
 
 if TYPE_CHECKING:
     import httpx
@@ -42,6 +43,10 @@ _TARGET = re.compile(r"[^\s:/\\?#%\x00-\x1f\x7f]+")
 
 def _identifier(value: object) -> str:
     return str(value).strip() if type(value) in (str, int) else ""
+
+
+def _redact_openid(openid: str) -> str:
+    return hashlib.sha256(openid.encode()).hexdigest()[:12] if openid else "<empty>"
 
 
 def _destination(session_key: str) -> tuple[str, str]:
@@ -139,7 +144,7 @@ class QQChannel(Channel):
     def status(self) -> QQGatewayStatus:
         return self._gateway.status()
 
-    async def generate_share_url(self, callback_data: str | None = None) -> str:
+    async def generate_share_url(self, callback_data: str | None = None) -> QQShareLink:
         return await self._sender.generate_url_link(callback_data=callback_data)
 
     def _resolve_allowlist(self) -> tuple[set[str], set[str], bool]:
@@ -248,7 +253,7 @@ class QQChannel(Channel):
                     self._blocked_attempt_handler("group", group_id)
                 logger.warning(
                     "QQ group message ignored: group chat disabled (group_openid=%s)",
-                    group_id or "<empty>",
+                    _redact_openid(group_id),
                 )
                 return
             if not group_id or group_id not in allowed_groups:
@@ -256,18 +261,19 @@ class QQChannel(Channel):
                     self._blocked_attempt_handler("group", group_id)
                 logger.warning(
                     "QQ group message ignored: group not in allowlist (group_openid=%s)",
-                    group_id or "<empty>",
+                    _redact_openid(group_id),
                 )
                 return
             sender_id = _identifier(author.get("member_openid")) or _identifier(author.get("id"))
-            if users and sender_id not in users:
+            allowed_group_members = self._settings.allowed_qq_users
+            if allowed_group_members and sender_id not in allowed_group_members:
                 if self._blocked_attempt_handler is not None:
                     self._blocked_attempt_handler("group", group_id)
                 logger.warning(
                     "QQ group message ignored: member not in allowlist "
                     "(group_openid=%s, member_openid=%s)",
-                    group_id,
-                    sender_id or "<empty>",
+                    _redact_openid(group_id),
+                    _redact_openid(sender_id),
                 )
                 return
             scope, chat_id, chat_type = "group", group_id, "group"

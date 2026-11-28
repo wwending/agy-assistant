@@ -16,6 +16,7 @@ from app.channels import (
     QQMessageSender,
     QQTokenManager,
 )
+from app.channels.qq.sender import QQShareLink
 from app.config import Settings
 from app.main import create_app
 from app.plugins import Plugin, PluginResult, plugin_command
@@ -472,13 +473,14 @@ async def test_channel_status_and_generate_share_url(settings):
     settings.qq_bot_sandbox = True
     router = create_autospec(AssistantRouter, instance=True)
     sender = create_autospec(QQMessageSender, instance=True)
-    sender.generate_url_link.return_value = "https://qun.qq.com/qunpro/robot/qunshare?k=test"
+    share = QQShareLink("https://qun.qq.com/qunpro/robot/qunshare?k=test", has_callback=True)
+    sender.generate_url_link.return_value = share
     channel = QQChannel(settings, router, sender=sender)
     status = channel.status()
     assert status.state == "stopped"
     assert status.sandbox is True
     url = await channel.generate_share_url(callback_data="PAIR99")
-    assert url == "https://qun.qq.com/qunpro/robot/qunshare?k=test"
+    assert url == share
     sender.generate_url_link.assert_awaited_once_with(callback_data="PAIR99")
 
 
@@ -512,6 +514,17 @@ async def test_channel_dynamic_allowlist_provider_for_inbound_and_proactive(sett
     assert not await channel.send_proactive("qq:group:g1", "group push")
     allow_group = True
     assert await channel.send_proactive("qq:group:g1", "group push")
+    allowed_users.clear()
+    await channel.handle_gateway_event(
+        GROUP,
+        {
+            "id": "group-message",
+            "group_openid": "g1",
+            "author": {"member_openid": "person"},
+            "content": "group greeting",
+        },
+    )
+    assert router.handle_message.await_args.args[0].session_key == "qq:group:g1"
 
 
 async def test_channel_friend_add_dispatch_and_no_router_forwarding(settings, caplog):
@@ -657,10 +670,11 @@ async def test_channel_group_blocked_attempts_and_redacted_logging(settings, cap
         ("group", "grp-ok"),
     ]
     router.handle_message.assert_not_awaited()
-    assert "grp-disabled" in caplog.text
-    assert "grp-unlisted" in caplog.text
-    assert "grp-ok" in caplog.text
-    assert "outsider" in caplog.text
+    assert "group chat disabled (group_openid=" in caplog.text
+    assert "group not in allowlist (group_openid=" in caplog.text
+    assert "member not in allowlist (group_openid=" in caplog.text
+    for openid in ("grp-disabled", "grp-unlisted", "grp-ok", "outsider"):
+        assert openid not in caplog.text
     assert secret_group_text not in caplog.text
 
 

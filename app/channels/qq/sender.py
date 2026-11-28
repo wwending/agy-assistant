@@ -6,6 +6,7 @@ import logging
 import time
 from collections import OrderedDict
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any
 from urllib.parse import quote, urlsplit
 
@@ -31,6 +32,12 @@ def _valid_http_url(value: object) -> str | None:
 
 class QQSendError(RuntimeError):
     """QQ did not accept a message."""
+
+
+@dataclass(frozen=True)
+class QQShareLink:
+    url: str
+    has_callback: bool = False
 
 
 class QQMessageSender:
@@ -114,7 +121,7 @@ class QQMessageSender:
             raise QQSendError(f"QQ message request returned error code {code}")
         return body
 
-    async def generate_url_link(self, callback_data: str | None = None) -> str:
+    async def generate_url_link(self, callback_data: str | None = None) -> QQShareLink:
         """Generate a bot C2C share URL via /v2/generate_url_link, falling back to /users/@me."""
         payload: dict[str, Any] = {}
         if callback_data is not None:
@@ -150,7 +157,7 @@ class QQMessageSender:
                         url = _valid_http_url(data.get("url")) if isinstance(data, dict) else None
                         url = url or _valid_http_url(body.get("url"))
                         if url is not None:
-                            return url
+                            return QQShareLink(url, has_callback="callback_data" in payload)
         except Exception:
             logger.warning("QQ generate_url_link failed, falling back to /users/@me")
 
@@ -179,7 +186,7 @@ class QQMessageSender:
                         if url is None and isinstance(body.get("data"), dict):
                             url = _valid_http_url(body["data"].get("share_url"))
                         if url is not None:
-                            return url
+                            return QQShareLink(url)
         except Exception:
             pass
 

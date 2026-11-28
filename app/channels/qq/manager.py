@@ -23,6 +23,7 @@ from .pairing import (
     QQPairingManager,
 )
 from .runtime_store import QQEffectiveConfig, QQRuntimeStore, mask_secret
+from .sender import QQShareLink
 
 if TYPE_CHECKING:
     from app.channels.router import AssistantRouter
@@ -372,15 +373,17 @@ class QQChannelManager:
         code = QQPairingManager.generate_code()
         share_url: str | None = None
         qr_svg: str | None = None
+        can_pair_from_qr = False
 
         channel = self._active_channel
         gen_share = getattr(channel, "generate_share_url", None) if channel is not None else None
         if callable(gen_share):
             try:
-                candidate_url = await gen_share(callback_data=code)
-                if isinstance(candidate_url, str) and candidate_url.strip():
-                    share_url = candidate_url.strip()
+                share_link = await gen_share(callback_data=code)
+                if isinstance(share_link, QQShareLink):
+                    share_url = share_link.url
                     qr_svg = render_qr_svg(share_url)
+                    can_pair_from_qr = share_link.has_callback
             except Exception as exc:
                 logger.warning(
                     "Could not generate QQ bot share URL for pairing session (%s)",
@@ -394,6 +397,7 @@ class QQChannelManager:
             share_url=share_url,
             qr_svg=qr_svg,
             code=code,
+            can_pair_from_qr=can_pair_from_qr,
         )
 
     async def cancel_pairing_session(self) -> None:
@@ -433,6 +437,7 @@ class QQChannelManager:
                 "expires_at": active_pairing.expires_at,
                 "share_url": active_pairing.share_url,
                 "qr_svg": active_pairing.qr_svg,
+                "can_pair_from_qr": active_pairing.can_pair_from_qr,
             }
 
         blocked_list = [

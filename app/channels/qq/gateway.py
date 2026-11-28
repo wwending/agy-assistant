@@ -222,9 +222,12 @@ class QQGatewayClient:
         if isinstance(body, dict):
             url = body.get("url")
             if isinstance(url, str):
-                parsed = urlsplit(url)
-                if parsed.scheme == "wss" and parsed.hostname and parsed.username is None:
-                    return url
+                try:
+                    parsed = urlsplit(url)
+                    if parsed.scheme == "wss" and parsed.hostname and parsed.username is None:
+                        return url
+                except ValueError:
+                    pass
         raise QQGatewayError("QQ gateway discovery returned an invalid WSS URL")
 
     async def _run(self) -> None:

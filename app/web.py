@@ -699,7 +699,14 @@ def create_web_router(
         manager = _resolve_qq_manager(request)
         if manager is None:
             return JSONResponse({"error": "qq_manager_unavailable"}, status_code=503)
-        return JSONResponse(manager.get_status_view(), status_code=200)
+        status = manager.get_status_view()
+        status["blocked_attempts_html"] = templates.env.get_template(
+            "qq_blocked_attempts.html"
+        ).render(
+            blocked_attempts=status["blocked_attempts"],
+            csrf_token=_create_csrf_token(request, settings, session_version=int(payload["sv"])),
+        )
+        return JSONResponse(status, headers={"Cache-Control": "no-store"})
 
     @router.post("/settings/qq/config")
     async def settings_qq_save_config(
@@ -871,14 +878,23 @@ def create_web_router(
             status_code=200,
         )
 
-    @router.get("/api/settings/qq/qr-bind/poll")
+    @router.post("/api/settings/qq/qr-bind/poll")
     async def api_settings_qq_qr_bind_poll(
         request: Request,
-        task_id: str = Query(default=""),
+        task_id: str = Form(default=""),
     ) -> JSONResponse:
         payload = _read_session_payload(request, settings, auth_store)
         if payload is None:
             return JSONResponse({"error": "unauthorized"}, status_code=401)
+
+        token = await _extract_api_csrf_token(request)
+        if not _verify_csrf_token(
+            request, settings, session_version=int(payload["sv"]), token=token
+        ):
+            return JSONResponse(
+                {"error": "invalid_csrf_token", "detail": "CSRF 校验失败，请刷新页面后重试。"},
+                status_code=403,
+            )
 
         manager = _resolve_qq_manager(request)
         if manager is None:
@@ -944,6 +960,7 @@ def create_web_router(
                 "expires_at": session.expires_at,
                 "share_url": session.share_url,
                 "qr_svg": session.qr_svg,
+                "can_pair_from_qr": session.can_pair_from_qr,
             },
             status_code=200,
         )

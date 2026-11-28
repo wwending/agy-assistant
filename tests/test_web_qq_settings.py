@@ -21,6 +21,7 @@ from app.channels.qq.onboarding import (
     QQOnboardingService,
 )
 from app.channels.qq.runtime_store import QQRuntimeStore
+from app.channels.qq.sender import QQShareLink
 from app.config import Settings
 from app.main import create_app
 
@@ -113,12 +114,9 @@ def test_qq_settings_auth_and_mcp_bearer_rejection(tmp_path: Path) -> None:
         anon.get("/settings/qq", headers=bearer_headers, follow_redirects=False).status_code == 303
     )
     assert anon.get("/api/settings/qq/status", headers=bearer_headers).status_code == 401
-    assert (
-        anon.get("/api/settings/qq/qr-bind/poll?task_id=abc", headers=bearer_headers).status_code
-        == 401
-    )
     for api_post in (
         "/api/settings/qq/qr-bind/start",
+        "/api/settings/qq/qr-bind/poll",
         "/api/settings/qq/pairing/start",
         "/api/settings/qq/pairing/cancel",
     ):
@@ -164,6 +162,7 @@ def test_qq_settings_csrf_enforced_across_all_mutating_routes(tmp_path: Path) ->
 
     api_mutators = [
         "/api/settings/qq/qr-bind/start",
+        "/api/settings/qq/qr-bind/poll",
         "/api/settings/qq/pairing/start",
         "/api/settings/qq/pairing/cancel",
     ]
@@ -171,6 +170,7 @@ def test_qq_settings_csrf_enforced_across_all_mutating_routes(tmp_path: Path) ->
         assert browser_a.post(path).status_code == 403
         assert browser_a.post(path, headers={"X-CSRF-Token": "invalid"}).status_code == 403
         assert browser_b.post(path, headers={"X-CSRF-Token": csrf_a}).status_code == 403
+    assert browser_a.get("/api/settings/qq/qr-bind/poll").status_code == 405
 
 
 def test_manual_config_save_blank_secret_preservation_hot_reload_toggle_and_reset(
@@ -363,6 +363,9 @@ def test_qr_bind_start_poll_happy_path_and_upstream_error(
     app.state.qq_manager._onboarding = QQOnboardingService(http_client=http_client)
 
     client, csrf = _login_client(app)
+    poll_path = "/api/settings/qq/qr-bind/poll"
+    poll_data = {"task_id": "qr-web-1"}
+    csrf_header = {"X-CSRF-Token": csrf}
 
     # Error path on start -> 502 sanitized JSON
     fail_mode["fail_start"] = True
@@ -381,19 +384,19 @@ def test_qr_bind_start_poll_happy_path_and_upstream_error(
     assert start_data["expires_at"]
 
     # Poll pending
-    poll1 = client.get("/api/settings/qq/qr-bind/poll?task_id=qr-web-1")
+    poll1 = client.post(poll_path, data=poll_data, headers=csrf_header)
     assert poll1.status_code == 200
     assert poll1.json()["status"] == "pending"
 
     # Poll error path -> 502
     fail_mode["fail_poll"] = True
-    poll_err = client.get("/api/settings/qq/qr-bind/poll?task_id=qr-web-1")
+    poll_err = client.post(poll_path, data=poll_data, headers=csrf_header)
     assert poll_err.status_code == 502
     assert poll_err.json()["status"] == "error"
 
     # Poll completed -> saves credentials + owner OpenID, hot-reloads, NEVER leaks app_secret
     fail_mode["fail_poll"] = False
-    poll2 = client.get("/api/settings/qq/qr-bind/poll?task_id=qr-web-1")
+    poll2 = client.post(poll_path, data=poll_data, headers=csrf_header)
     assert poll2.status_code == 200
     poll2_body = poll2.json()
     assert poll2_body == {
@@ -413,8 +416,9 @@ def test_qr_bind_start_poll_happy_path_and_upstream_error(
     assert gw_start.await_count == 1
 
 
+@pytest.mark.parametrize("has_callback", [True, False])
 def test_pairing_start_cancel_blocked_attempt_approval_and_allowlist_removal(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, has_callback: bool
 ) -> None:
     cfg = _make_settings(
         tmp_path,
@@ -427,7 +431,11 @@ def test_pairing_start_cancel_blocked_attempt_approval_and_allowlist_removal(
     monkeypatch.setattr(
         app.state.qq_channel,
         "generate_share_url",
-        AsyncMock(return_value="https://qun.qq.com/qunpro/robot/share?cb=ok"),
+        AsyncMock(
+            return_value=QQShareLink(
+                "https://qun.qq.com/qunpro/robot/share?cb=ok", has_callback=has_callback
+            )
+        ),
     )
 
     client, csrf = _login_client(app)
@@ -440,16 +448,29 @@ def test_pairing_start_cancel_blocked_attempt_approval_and_allowlist_removal(
     assert pair_data["share_url"] == "https://qun.qq.com/qunpro/robot/share?cb=ok"
     assert pair_data["qr_svg"].startswith("<svg")
     assert pair_data["expires_at"]
+    assert pair_data["can_pair_from_qr"] is has_callback
+    page = client.get("/settings/qq")
+    assert ('id="pairing-hint-auto" hidden' in page.text) is not has_callback
+    assert ('id="pairing-hint-manual" hidden' in page.text) is has_callback
 
     # Cancel pairing session
     pair_cancel = client.post("/api/settings/qq/pairing/cancel", headers={"X-CSRF-Token": csrf})
     assert pair_cancel.status_code == 200
     assert pair_cancel.json() == {"ok": True}
-    assert client.get("/api/settings/qq/status").json()["pairing"] is None
+    idle = client.get("/api/settings/qq/status").json()
+    assert idle["pairing"] is None
+    assert "暂无未授权拦截记录" in idle["blocked_attempts_html"]
 
     # Record C2C and Group blocked attempts
     app.state.qq_manager.pairing.record_blocked_attempt("c2c", "BLOCKED_C2C_1")
     app.state.qq_manager.pairing.record_blocked_attempt("group", "BLOCKED_GROUP_1")
+
+    fragment = client.get("/api/settings/qq/status").json()["blocked_attempts_html"]
+    assert 'value="BLOCKED_C2C_1"' in fragment
+    assert 'name="csrf_token"' in fragment
+    assert "一键允许" in fragment
+    assert "BLOCKED_GROUP_1" in fragment
+    assert 'value="BLOCKED_GROUP_1"' not in fragment
 
     page = client.get("/settings/qq")
     assert page.status_code == 200
@@ -490,6 +511,7 @@ def test_pairing_start_cancel_blocked_attempt_approval_and_allowlist_removal(
     st = client.get("/api/settings/qq/status").json()
     assert st["allowed_c2c_openids"] == ["ENV_USER_A", "BLOCKED_C2C_1"]
     assert [a["openid"] for a in st["blocked_attempts"]] == ["BLOCKED_GROUP_1"]
+    assert "BLOCKED_C2C_1" not in st["blocked_attempts_html"]
 
     # Remove .env-originated OpenID persists under SQLite full-override semantics
     remove_resp = client.post(
