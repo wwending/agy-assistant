@@ -1,0 +1,123 @@
+name: Deploy
+
+# Safe CD skeleton for self-hosted deployments.
+# - Manual triggers default to dry_run=true.
+# - Release tags (v*.*.*) run pre-deploy verification and require GitHub Environment
+#   protection rules plus environment-scoped secrets before any remote action executes.
+# - Never hardcode hostnames, IP addresses, usernames, or credentials in this workflow.
+#
+# Expected GitHub Environment secrets (when enabling live SSH deployment):
+#   DEPLOY_HOST     - Target server hostname or IP
+#   DEPLOY_PORT     - SSH port (optional; defaults to 22)
+#   DEPLOY_USER     - SSH deploy user
+#   DEPLOY_SSH_KEY  - Private SSH key authorized on the target host
+#   DEPLOY_APP_DIR  - Remote repo directory (e.g., /opt/wechat-article-kb)
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Git ref (branch, tag, or commit SHA) to deploy (defaults to current ref)"
+        required: false
+        default: ""
+        type: string
+      environment:
+        description: "Target GitHub Environment"
+        required: true
+        default: production
+        type: choice
+        options:
+          - staging
+          - production
+      dry_run:
+        description: "Dry run only (verify and print deployment plan without touching remote host)"
+        required: true
+        default: true
+        type: boolean
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-${{ inputs.environment || 'production' }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Pre-Deploy Verification
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout target ref
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Run quality gates
+        run: |
+          ruff check .
+          ruff format --check .
+          mypy app
+          pytest -v
+
+  deploy:
+    name: Deploy (${{ inputs.environment || 'production' }})
+    needs: verify
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment || 'production' }}
+
+    steps:
+      - name: Checkout target ref
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+
+      - name: Evaluate deployment guard & execute plan
+        env:
+          TARGET_ENV: ${{ inputs.environment || 'production' }}
+          TARGET_REF: ${{ inputs.ref || github.ref_name }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || 'false' }}
+          HAS_DEPLOY_HOST: ${{ secrets.DEPLOY_HOST != '' }}
+          HAS_DEPLOY_USER: ${{ secrets.DEPLOY_USER != '' }}
+          HAS_DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY != '' }}
+          HAS_DEPLOY_APP_DIR: ${{ secrets.DEPLOY_APP_DIR != '' }}
+        run: |
+          set -euo pipefail
+
+          echo "=== agy-assistant Deployment Guard ==="
+          echo "Event:       ${GITHUB_EVENT_NAME}"
+          echo "Environment: ${TARGET_ENV}"
+          echo "Target Ref:  ${TARGET_REF}"
+          echo "Commit SHA:  ${GITHUB_SHA}"
+          echo "Dry Run:     ${DRY_RUN}"
+
+          if [[ "${DRY_RUN}" == "true" ]]; then
+            echo "[DRY-RUN] Verification succeeded. Skipping remote deployment actions."
+            echo "[DRY-RUN] Planned remote steps when enabled:"
+            echo "  1. Sync repository at ${TARGET_REF} into DEPLOY_APP_DIR"
+            echo "  2. Update virtualenv dependencies (.venv/bin/pip install -e .)"
+            echo "  3. Restart systemd unit (wechat-article-kb.service) and run health check"
+            exit 0
+          fi
+
+          if [[ "${HAS_DEPLOY_HOST}" != "true" || "${HAS_DEPLOY_USER}" != "true" || "${HAS_DEPLOY_SSH_KEY}" != "true" || "${HAS_DEPLOY_APP_DIR}" != "true" ]]; then
+            echo "::notice::Remote deployment secrets (DEPLOY_HOST, DEPLOY_USER, DEPLOY_SSH_KEY, DEPLOY_APP_DIR) are not configured for environment '${TARGET_ENV}'. Skipping remote deploy safely."
+            exit 0
+          fi
+
+          echo "::notice::CD skeleton guard passed for '${TARGET_ENV}'. Wire your self-hosted SSH/systemd deploy command in this step once host provisioning is ready."

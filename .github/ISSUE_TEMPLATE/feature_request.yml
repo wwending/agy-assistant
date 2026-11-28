@@ -1,0 +1,67 @@
+name: Feature Request / 功能需求
+description: Propose a new feature, channel adapter, plugin capability, or enhancement / 提出新功能、新渠道或改进建议
+title: "feat: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for proposing an improvement to **agy-assistant**!
+        Please check `GLOSSARY.md` and `docs/adr/` first to align with existing terminology and architectural decisions.
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area / 所属模块
+      description: Which part of the system does this request primarily affect?
+      options:
+        - Multi-Channel Core / 多渠道核心
+        - Channel Adapter (Telegram / QQ / Other)
+        - Plugin Engine / 插件引擎
+        - MCP & Skills / 工具与技能
+        - Knowledge Base & Web UI / 知识库与界面
+        - Proactive Scheduler / 定时任务
+        - Security & Sandbox / 安全与隔离
+        - CI/CD & Engineering / 工程化与 CI/CD
+        - Documentation / 文档
+    validations:
+      required: true
+
+  - type: textarea
+    id: background
+    attributes:
+      label: Background & Problem Statement / 背景与痛点
+      description: What problem are you trying to solve, and why does it matter?
+      placeholder: Describe the current limitation or user scenario...
+    validations:
+      required: true
+
+  - type: textarea
+    id: goals
+    attributes:
+      label: Goals & Proposed Design / 目标与建议方案
+      description: Describe the expected behavior, API/config sketch, or user workflow.
+      placeholder: Outline goals and proposed implementation approach...
+    validations:
+      required: true
+
+  - type: textarea
+    id: non_goals
+    attributes:
+      label: Non-Goals / 非目标
+      description: Explicitly state what is out of scope to keep the issue focused.
+      placeholder: What should this change intentionally avoid?
+    validations:
+      required: false
+
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance Criteria / 验收标准
+      description: Concrete, verifiable conditions for considering this issue done.
+      placeholder: |
+        - [ ] Behavior verified with unit/integration tests
+        - [ ] Docs / `.env.example` updated if needed
+        - [ ] CI quality gates pass
+    validations:
+      required: false

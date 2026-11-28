@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Project README & Setup Guide / 项目文档与部署指南
+    url: https://github.com/wwending/agy-assistant/blob/main/README.md
+    about: Read architecture overview, local setup, and server deployment docs before opening an issue.
+  - name: Architecture Decision Records (ADRs) / 架构决策记录
+    url: https://github.com/wwending/agy-assistant/tree/main/docs/adr
+    about: Browse existing ADRs and design rationale before proposing an RFC.
+  - name: Domain Glossary / 领域术语表
+    url: https://github.com/wwending/agy-assistant/blob/main/GLOSSARY.md
+    about: Check canonical domain terminology used across code and documentation.

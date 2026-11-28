@@ -1,0 +1,64 @@
+name: Bug Report / 缺陷报告
+description: Report unexpected behavior, regressions, or runtime errors / 报告 Bug、回归问题或运行报错
+title: "fix: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please provide clear reproduction details.
+        **Security Reminder:** Never paste real bot tokens, AppSecrets, session secrets, cookies, or private server credentials into issue reports.
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: Describe the Bug / 问题描述
+      description: A concise description of what went wrong.
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce / 复现步骤
+      description: Exact steps, commands, or messages that trigger the issue.
+      placeholder: |
+        1. Configure ...
+        2. Send ...
+        3. Observe ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected_vs_actual
+    attributes:
+      label: Expected vs. Actual Behavior / 预期行为与实际表现
+      description: What did you expect to happen, and what happened instead?
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs & Error Output / 日志与报错输出
+      description: Relevant sanitized stack trace or journalctl/uvicorn output.
+      render: shell
+    validations:
+      required: false
+
+  - type: input
+    id: environment
+    attributes:
+      label: Environment / 运行环境
+      description: OS, Python version, git commit/tag, and active channels (e.g., Debian 12, Python 3.12, Telegram + QQ).
+      placeholder: "Ubuntu 24.04, Python 3.12.3, commit abc1234, Telegram"
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: security_check
+    attributes:
+      label: Security Checklist / 安全确认
+      options:
+        - label: I have redacted all tokens, secrets, personal openids/chat IDs, and private host details from this report.
+          required: true
