@@ -8,11 +8,10 @@ import re
 import sqlite3
 import threading
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Iterator
 
 from pydantic import BaseModel
 
@@ -89,10 +88,10 @@ DEFAULT_NIGHTLY_MEMORY_PROMPT = (
 
 def _utc_now(now_utc: datetime | None = None) -> datetime:
     if now_utc is None:
-        return datetime.now(timezone.utc)
+        return datetime.now(UTC)
     if now_utc.tzinfo is None:
-        return now_utc.replace(tzinfo=timezone.utc)
-    return now_utc.astimezone(timezone.utc)
+        return now_utc.replace(tzinfo=UTC)
+    return now_utc.astimezone(UTC)
 
 
 def _utc_now_iso(now_utc: datetime | None = None) -> str:
@@ -254,9 +253,7 @@ def _next_five_field_cron(expr: str, now_local: datetime) -> datetime:
                     year=candidate.year + 1, month=1, day=1, hour=0, minute=0
                 )
             else:
-                candidate = candidate.replace(
-                    month=candidate.month + 1, day=1, hour=0, minute=0
-                )
+                candidate = candidate.replace(month=candidate.month + 1, day=1, hour=0, minute=0)
             continue
 
         dom_match = candidate.day in doms
@@ -306,7 +303,7 @@ def _parse_once_timestamp(schedule_expr: str) -> datetime:
         raise ValueError(f"Invalid ISO timestamp for 'once' job: {schedule_expr!r}") from exc
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=SHANGHAI_TZ)
-    return dt.astimezone(timezone.utc)
+    return dt.astimezone(UTC)
 
 
 def compute_next_run(
@@ -344,7 +341,7 @@ def compute_next_run(
         candidate = now_local.replace(hour=hour, minute=minute, second=0, microsecond=0)
         if candidate <= now_local:
             candidate += timedelta(days=1)
-        return candidate.astimezone(timezone.utc).isoformat(timespec="seconds")
+        return candidate.astimezone(UTC).isoformat(timespec="seconds")
 
     tokens = expr.split()
 
@@ -356,13 +353,13 @@ def compute_next_run(
         for day_offset in range(0, 8):
             candidate = base + timedelta(days=day_offset)
             if candidate.weekday() in weekdays and candidate > now_local:
-                return candidate.astimezone(timezone.utc).isoformat(timespec="seconds")
+                return candidate.astimezone(UTC).isoformat(timespec="seconds")
         raise ValueError(f"Could not compute next run for weekly expression: {expr!r}")
 
     # Format 3: standard 5-field cron "M H DOM MON DOW"
     if len(tokens) == 5:
         candidate = _next_five_field_cron(expr, now_local)
-        return candidate.astimezone(timezone.utc).isoformat(timespec="seconds")
+        return candidate.astimezone(UTC).isoformat(timespec="seconds")
 
     raise ValueError(
         f"Unsupported cron schedule expression {expr!r}. "
@@ -802,7 +799,10 @@ class ProactiveScheduler:
         return executed
 
     async def _loop(self) -> None:
-        logger.info("ProactiveScheduler background loop started (interval=%.1fs).", self.poll_interval_seconds)
+        logger.info(
+            "ProactiveScheduler background loop started (interval=%.1fs).",
+            self.poll_interval_seconds,
+        )
         while True:
             try:
                 await self.run_due_jobs()

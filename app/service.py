@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import Awaitable, Callable
+from collections.abc import Awaitable, Callable
 
 from app.config import Settings
 from app.enricher import CodexEnricher
@@ -96,7 +96,9 @@ class ArticleService:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                logger.exception("Unexpected error in Enrichment worker for %s: %s", article_id, exc)
+                logger.exception(
+                    "Unexpected error in Enrichment worker for %s: %s", article_id, exc
+                )
             finally:
                 self._queue.task_done()
 

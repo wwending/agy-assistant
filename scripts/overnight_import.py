@@ -17,7 +17,7 @@ import random
 import re
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -36,7 +36,7 @@ logger = logging.getLogger("overnight_import")
 
 
 def _utc_iso() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+    return datetime.now(UTC).isoformat(timespec="seconds")
 
 
 def _write_json_atomic(path: Path, payload: Any) -> None:
@@ -311,7 +311,9 @@ async def run_overnight_import(
         status["enrich_total"] = len(pending)
         status["updated_at"] = _utc_iso()
         _write_json_atomic(status_path, status)
-        logger.info("Starting Phase 2: enriching %d unenriched articles (newest first)", len(pending))
+        logger.info(
+            "Starting Phase 2: enriching %d unenriched articles (newest first)", len(pending)
+        )
 
         consecutive_failures = 0
         cooldown_retries = 0
@@ -402,7 +404,9 @@ async def run_overnight_import(
                         _write_json_atomic(status_path, status)
                         continue
                     else:
-                        status["enrich_paused_reason"] = f"Stopped after {max_quota_waits} quota wait cycles: {exc}"
+                        status["enrich_paused_reason"] = (
+                            f"Stopped after {max_quota_waits} quota wait cycles: {exc}"
+                        )
                         logger.error("Stopping Phase 2 after max quota waits: %s", exc)
                         break
                 else:
@@ -444,16 +448,31 @@ def main() -> None:
         level=logging.INFO,
         format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
     )
-    parser = argparse.ArgumentParser(description="Overnight resumable importer for historical WeChat articles")
+    parser = argparse.ArgumentParser(
+        description="Overnight resumable importer for historical WeChat articles"
+    )
     parser.add_argument("--input", default="", help="Path to exported JSON array file")
-    parser.add_argument("--enrich-only", action="store_true", help="Skip Phase 1 and enrich remaining unenriched articles")
+    parser.add_argument(
+        "--enrich-only",
+        action="store_true",
+        help="Skip Phase 1 and enrich remaining unenriched articles",
+    )
     parser.add_argument("--archive-delay-min", type=float, default=2.5)
     parser.add_argument("--archive-delay-max", type=float, default=3.8)
     parser.add_argument("--enrich-delay", type=float, default=4.0)
-    parser.add_argument("--enrich-limit", type=int, default=0, help="0 = enrich all unenriched articles")
+    parser.add_argument(
+        "--enrich-limit", type=int, default=0, help="0 = enrich all unenriched articles"
+    )
     parser.add_argument("--skip-enrich", action="store_true")
-    parser.add_argument("--quota-wait-minutes", type=int, default=125, help="Minutes to sleep when Codex quota hits limit")
-    parser.add_argument("--max-quota-waits", type=int, default=6, help="Max overnight quota sleep cycles")
+    parser.add_argument(
+        "--quota-wait-minutes",
+        type=int,
+        default=125,
+        help="Minutes to sleep when Codex quota hits limit",
+    )
+    parser.add_argument(
+        "--max-quota-waits", type=int, default=6, help="Max overnight quota sleep cycles"
+    )
     args = parser.parse_args()
 
     if not args.enrich_only and not args.input:

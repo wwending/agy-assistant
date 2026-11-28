@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -24,7 +24,7 @@ from app.storage import ArticleStorage
 
 def test_compute_next_run_asia_shanghai_once_and_cron_formats() -> None:
     # Reference: 2026-11-26 20:00:00+08:00 (Thursday) == 2026-11-26 12:00:00+00:00
-    now_utc = datetime(2026, 11, 26, 12, 0, 0, tzinfo=timezone.utc)
+    now_utc = datetime(2026, 11, 26, 12, 0, 0, tzinfo=UTC)
 
     # 1. `once` with explicit +08:00 offset
     once_utc = compute_next_run("once", "2026-11-27T08:30:00+08:00", now_utc=now_utc)
@@ -142,7 +142,13 @@ async def test_scheduler_persistence_due_execution_heartbeat_suppression_and_del
     # Verify SQLite persistence across a brand new scheduler instance
     scheduler2 = ProactiveScheduler(settings, runner, notify_callback=notify)
     persisted_names = {j.name for j in scheduler2.list_jobs()}
-    assert {"morning-brief", "nightly-memory-distill", "stretch-reminder", "silent-check", "weekly-review"} <= persisted_names
+    assert {
+        "morning-brief",
+        "nightly-memory-distill",
+        "stretch-reminder",
+        "silent-check",
+        "weekly-review",
+    } <= persisted_names
 
     # Run due jobs now
     executed_ids = await scheduler2.run_due_jobs()
@@ -167,7 +173,11 @@ async def test_scheduler_persistence_due_execution_heartbeat_suppression_and_del
     toggled = scheduler2.toggle_job(cron_job.id)
     assert toggled is not None and toggled.enabled is False
     toggled_back = scheduler2.toggle_job(cron_job.id)
-    assert toggled_back is not None and toggled_back.enabled is True and toggled_back.next_run_at is not None
+    assert (
+        toggled_back is not None
+        and toggled_back.enabled is True
+        and toggled_back.next_run_at is not None
+    )
     assert scheduler2.delete_job(cron_job.id) is True
     assert scheduler2.delete_job(cron_job.id) is False
 
@@ -282,7 +292,9 @@ def test_scheduler_mcp_protocol_and_all_four_tools(tmp_path: Path) -> None:
         "delete_scheduled_job",
     ]
 
-    def call_tool(req_id: int, name: str, arguments: dict[str, Any]) -> tuple[bool, dict[str, Any] | str]:
+    def call_tool(
+        req_id: int, name: str, arguments: dict[str, Any]
+    ) -> tuple[bool, dict[str, Any] | str]:
         resp = client.post(
             "/mcp/scheduler",
             headers=_headers(),

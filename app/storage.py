@@ -9,10 +9,10 @@ import shutil
 import sqlite3
 import threading
 from collections import Counter
+from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Iterator
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import yaml
@@ -69,7 +69,7 @@ _GENERIC_TRACKING_PARAMS = {
 
 def utc_now_iso() -> str:
     """Return current UTC timestamp as an ISO-8601 string."""
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+    return datetime.now(UTC).isoformat(timespec="seconds")
 
 
 def canonicalize_url(url: str) -> str:
@@ -109,7 +109,8 @@ def canonicalize_url(url: str) -> str:
                 kept = sorted(
                     (k, v)
                     for k, v in query_pairs
-                    if k.lower() not in _WECHAT_EPHEMERAL_PARAMS and not k.lower().startswith("utm_")
+                    if k.lower() not in _WECHAT_EPHEMERAL_PARAMS
+                    and not k.lower().startswith("utm_")
                 )
             return urlunsplit((scheme, netloc, "/s", urlencode(kept), ""))
 
@@ -260,7 +261,9 @@ class ArticleStorage:
                     """
                 )
 
-    def _row_to_summary(self, row: sqlite3.Row, annotations_count: int | None = None) -> ArticleSummary:
+    def _row_to_summary(
+        self, row: sqlite3.Row, annotations_count: int | None = None
+    ) -> ArticleSummary:
         count = annotations_count
         if count is None:
             count = int(row["annotations_count"]) if "annotations_count" in row.keys() else 0
@@ -505,7 +508,9 @@ class ArticleStorage:
                         (aid, source, now),
                     )
                     self._sync_fts(conn, aid)
-                    updated_row = conn.execute("SELECT * FROM articles WHERE id = ?", (aid,)).fetchone()
+                    updated_row = conn.execute(
+                        "SELECT * FROM articles WHERE id = ?", (aid,)
+                    ).fetchone()
                     detail = self._load_detail(conn, updated_row)
                     is_recapture = True
                 else:
@@ -541,7 +546,9 @@ class ArticleStorage:
                         (aid, source, now),
                     )
                     self._sync_fts(conn, aid)
-                    inserted_row = conn.execute("SELECT * FROM articles WHERE id = ?", (aid,)).fetchone()
+                    inserted_row = conn.execute(
+                        "SELECT * FROM articles WHERE id = ?", (aid,)
+                    ).fetchone()
                     detail = self._load_detail(conn, inserted_row)
                     is_recapture = False
 
@@ -588,7 +595,9 @@ class ArticleStorage:
         """Persist Enrichment results (or failure state) and update YAML frontmatter."""
         with self._lock:
             with self._connect() as conn:
-                existing = conn.execute("SELECT * FROM articles WHERE id = ?", (article_id,)).fetchone()
+                existing = conn.execute(
+                    "SELECT * FROM articles WHERE id = ?", (article_id,)
+                ).fetchone()
                 if existing is None:
                     raise KeyError(f"Article not found: {article_id}")
 
@@ -644,7 +653,9 @@ class ArticleStorage:
         """Partially update Enrichment metadata (e.g. from MCP or Web UI) without touching body."""
         with self._lock:
             with self._connect() as conn:
-                existing = conn.execute("SELECT * FROM articles WHERE id = ?", (article_id,)).fetchone()
+                existing = conn.execute(
+                    "SELECT * FROM articles WHERE id = ?", (article_id,)
+                ).fetchone()
                 if existing is None:
                     raise KeyError(f"Article not found: {article_id}")
 
@@ -694,7 +705,9 @@ class ArticleStorage:
         text = content.strip()
         with self._lock:
             with self._connect() as conn:
-                exists = conn.execute("SELECT 1 FROM articles WHERE id = ?", (article_id,)).fetchone()
+                exists = conn.execute(
+                    "SELECT 1 FROM articles WHERE id = ?", (article_id,)
+                ).fetchone()
                 if exists is None:
                     raise KeyError(f"Article not found: {article_id}")
 
@@ -705,7 +718,8 @@ class ArticleStorage:
                     """,
                     (article_id, text, source, now),
                 )
-                ann_id = int(cur.lastrowid)
+                ann_id = cur.lastrowid
+                assert ann_id is not None  # A successful INSERT into this rowid table sets it.
                 self._sync_fts(conn, article_id)
                 row = conn.execute("SELECT * FROM articles WHERE id = ?", (article_id,)).fetchone()
                 detail = self._load_detail(conn, row)
@@ -739,7 +753,9 @@ class ArticleStorage:
             ).fetchone()
             return str(row["article_id"]) if row is not None else None
 
-    def get_latest_captured_article(self, within_minutes: int | None = None) -> ArticleDetail | None:
+    def get_latest_captured_article(
+        self, within_minutes: int | None = None
+    ) -> ArticleDetail | None:
         """Return the most recently captured Article, optionally bounded by a time window."""
         with self._connect() as conn:
             row = conn.execute(
@@ -750,8 +766,8 @@ class ArticleStorage:
             if within_minutes is not None:
                 last_dt = datetime.fromisoformat(row["last_captured_at"])
                 if last_dt.tzinfo is None:
-                    last_dt = last_dt.replace(tzinfo=timezone.utc)
-                cutoff = datetime.now(timezone.utc) - timedelta(minutes=within_minutes)
+                    last_dt = last_dt.replace(tzinfo=UTC)
+                cutoff = datetime.now(UTC) - timedelta(minutes=within_minutes)
                 if last_dt < cutoff:
                     return None
             return self._load_detail(conn, row)
@@ -833,7 +849,9 @@ class ArticleStorage:
 
         tokens = [t for t in (query or "").strip().split() if t]
 
-        def _run_query(extra_clauses: list[str], extra_params: list[object]) -> list[ArticleSummary]:
+        def _run_query(
+            extra_clauses: list[str], extra_params: list[object]
+        ) -> list[ArticleSummary]:
             where_parts = base_clauses + extra_clauses
             where_sql = f"WHERE {' AND '.join(where_parts)}" if where_parts else ""
             sql = f"""

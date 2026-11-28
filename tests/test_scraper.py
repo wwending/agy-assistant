@@ -69,7 +69,9 @@ async def test_scrape_wechat_article_metadata_and_localized_images(tmp_path: Pat
     def handler(request: httpx.Request) -> httpx.Response:
         url = str(request.url)
         if url.startswith("https://mp.weixin.qq.com/s/"):
-            return httpx.Response(200, text=WECHAT_SAMPLE_HTML, headers={"content-type": "text/html; charset=utf-8"})
+            return httpx.Response(
+                200, text=WECHAT_SAMPLE_HTML, headers={"content-type": "text/html; charset=utf-8"}
+            )
         if "mmbiz.qpic.cn/mmbiz_png" in url:
             seen_referers[url] = request.headers.get("referer")
             return httpx.Response(200, content=png_bytes, headers={"content-type": "image/png"})
@@ -145,7 +147,9 @@ async def test_generic_webpage_fallback(tmp_path: Path) -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         url = str(request.url)
         if url == "https://blog.example.com/posts/sqlite":
-            return httpx.Response(200, text=GENERIC_WEB_HTML, headers={"content-type": "text/html; charset=utf-8"})
+            return httpx.Response(
+                200, text=GENERIC_WEB_HTML, headers={"content-type": "text/html; charset=utf-8"}
+            )
         if url == "https://blog.example.com/assets/diagram.webp":
             return httpx.Response(200, content=webp_bytes, headers={"content-type": "image/webp"})
         return httpx.Response(404)
@@ -168,4 +172,6 @@ async def test_generic_webpage_fallback(tmp_path: Path) -> None:
     assert "Copyright 2026" not in result.markdown_content
     assert "alert(" not in result.markdown_content
     assert "/media/art_web_01/img_001.webp" in result.markdown_content
-    assert (tmp_path / "data" / "articles" / "art_web_01" / "images" / "img_001.webp").read_bytes() == webp_bytes
+    assert (
+        tmp_path / "data" / "articles" / "art_web_01" / "images" / "img_001.webp"
+    ).read_bytes() == webp_bytes

@@ -5,11 +5,12 @@ from __future__ import annotations
 import html
 import logging
 import re
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import AsyncIterator
+from typing import cast
 from urllib.parse import parse_qs, urljoin, urlsplit
 
 import httpx
@@ -74,12 +75,7 @@ def _decode_js_value(raw: str) -> str:
     """Decode common JS escape sequences and HTML entities from inline WeChat variables."""
     value = raw.strip()
     value = re.sub(r"\\x([0-9a-fA-F]{2})", lambda m: chr(int(m.group(1), 16)), value)
-    value = (
-        value.replace(r"\/", "/")
-        .replace(r"\"", '"')
-        .replace(r"\'", "'")
-        .replace(r"\\", "\\")
-    )
+    value = value.replace(r"\/", "/").replace(r"\"", '"').replace(r"\'", "'").replace(r"\\", "\\")
     return html.unescape(value).strip()
 
 
@@ -189,7 +185,7 @@ class ArticleScraper:
                     page = await browser.new_page()
                     await page.goto(url, wait_until="domcontentloaded", timeout=30000)
                     await page.wait_for_selector("#js_content", timeout=10000)
-                    return await page.content()
+                    return cast(str, await page.content())
             except Exception as exc:
                 raise CaptchaBlockedError(
                     f"WeChat captcha triggered and Camoufox fallback failed: {exc}"
@@ -214,7 +210,7 @@ class ArticleScraper:
                     page = await context.new_page()
                     await page.goto(url, wait_until="domcontentloaded", timeout=30000)
                     await page.wait_for_selector("#js_content", timeout=10000)
-                    return await page.content()
+                    return cast(str, await page.content())
                 finally:
                     await browser.close()
         except Exception as exc:
@@ -236,10 +232,7 @@ class ArticleScraper:
 
         for img in container.find_all("img"):
             raw_src = (
-                img.get("data-src")
-                or img.get("data-original")
-                or img.get("src")
-                or ""
+                img.get("data-src") or img.get("data-original") or img.get("src") or ""
             ).strip()
             if not raw_src or raw_src.startswith("data:"):
                 continue
@@ -283,7 +276,9 @@ class ArticleScraper:
                 if "data-src" in img.attrs:
                     del img.attrs["data-src"]
             except Exception as exc:
-                logger.warning("Failed to download image %s for article %s: %s", abs_url, article_id, exc)
+                logger.warning(
+                    "Failed to download image %s for article %s: %s", abs_url, article_id, exc
+                )
                 img["src"] = abs_url
                 if "data-src" in img.attrs:
                     del img.attrs["data-src"]
@@ -308,28 +303,38 @@ class ArticleScraper:
         if not body_raw and not has_pic_list:
             return None
 
-        title = (
-            _extract_js_var(html_text, r"""var\s+msg_title\s*=\s*(?:htmlDecode\(\s*)?(?:'([^']*)'|"([^"]*)")""")
-            or _extract_js_var(html_text, r"""\btitle\s*:\s*(?:JsDecode\(\s*)?(?:'((?:\\.|[^'\\])+)'|"((?:\\.|[^"\\])+)")""")
+        title = _extract_js_var(
+            html_text, r"""var\s+msg_title\s*=\s*(?:htmlDecode\(\s*)?(?:'([^']*)'|"([^"]*)")"""
+        ) or _extract_js_var(
+            html_text,
+            r"""\btitle\s*:\s*(?:JsDecode\(\s*)?(?:'((?:\\.|[^'\\])+)'|"((?:\\.|[^"\\])+)")""",
         )
         if not title:
             og_title = soup.find("meta", property="og:title")
-            if og_title and og_title.get("content"):
+            if isinstance(og_title, Tag) and og_title.get("content"):
                 title = html.unescape(str(og_title["content"])).strip()
         title = title or "无标题图文"
 
         official_account = (
-            _extract_js_var(html_text, r"""var\s+nickname\s*=\s*(?:htmlDecode\(\s*)?(?:"([^"]*)"|'([^']*)')""")
-            or _extract_js_var(html_text, r"""\bnick_name\s*:\s*(?:JsDecode\(\s*)?(?:'((?:\\.|[^'\\])+)'|"((?:\\.|[^"\\])+)")""")
+            _extract_js_var(
+                html_text, r"""var\s+nickname\s*=\s*(?:htmlDecode\(\s*)?(?:"([^"]*)"|'([^']*)')"""
+            )
+            or _extract_js_var(
+                html_text,
+                r"""\bnick_name\s*:\s*(?:JsDecode\(\s*)?(?:'((?:\\.|[^'\\])+)'|"((?:\\.|[^"\\])+)")""",
+            )
         ) or "未知公众号"
 
         publish_time: str | None = None
-        ct_raw = (
-            _extract_js_var(html_text, r"""var\s+ct\s*=\s*(?:"(\d+)"|'(\d+)'|(\d+))""")
-            or _extract_js_var(html_text, r"""create_time\s*:\s*(?:JsDecode\(\s*)?(?:'(\d+)'|"(\d+)"|(\d+))""")
+        ct_raw = _extract_js_var(
+            html_text, r"""var\s+ct\s*=\s*(?:"(\d+)"|'(\d+)'|(\d+))"""
+        ) or _extract_js_var(
+            html_text, r"""create_time\s*:\s*(?:JsDecode\(\s*)?(?:'(\d+)'|"(\d+)"|(\d+))"""
         )
         if ct_raw and ct_raw.isdigit():
-            publish_time = datetime.fromtimestamp(int(ct_raw), tz=_BEIJING_TZ).isoformat(timespec="seconds")
+            publish_time = datetime.fromtimestamp(int(ct_raw), tz=_BEIJING_TZ).isoformat(
+                timespec="seconds"
+            )
 
         # Extract image URLs from picture_page_info_list block
         pic_urls: list[str] = []
@@ -340,7 +345,10 @@ class ArticleScraper:
             flags=re.DOTALL,
         )
         search_scope = pic_block_match.group(1) if pic_block_match else html_text
-        for m in re.finditer(r"""cdn_url\s*:\s*(?:JsDecode\(\s*)?['"](https?://mmbiz\.qpic\.cn/[^'"]+)['"]""", search_scope):
+        for m in re.finditer(
+            r"""cdn_url\s*:\s*(?:JsDecode\(\s*)?['"](https?://mmbiz\.qpic\.cn/[^'"]+)['"]""",
+            search_scope,
+        ):
             img_url = _decode_js_value(m.group(1))
             if img_url and img_url not in seen_urls:
                 seen_urls.add(img_url)
@@ -447,7 +455,7 @@ class ArticleScraper:
         )
         if not title:
             og_title = soup.find("meta", property="og:title")
-            if og_title and og_title.get("content"):
+            if isinstance(og_title, Tag) and og_title.get("content"):
                 title = html.unescape(str(og_title["content"])).strip()
         if not title:
             h1 = soup.select_one("#activity-name")
@@ -468,7 +476,7 @@ class ArticleScraper:
                 official_account = js_name.get_text(" ", strip=True)
         if not official_account:
             author_meta = soup.find("meta", attrs={"name": "author"})
-            if author_meta and author_meta.get("content"):
+            if isinstance(author_meta, Tag) and author_meta.get("content"):
                 official_account = html.unescape(str(author_meta["content"])).strip()
         official_account = official_account or "未知公众号"
 
@@ -528,7 +536,7 @@ class ArticleScraper:
 
         title = ""
         og_title = soup.find("meta", property="og:title")
-        if og_title and og_title.get("content"):
+        if isinstance(og_title, Tag) and og_title.get("content"):
             title = html.unescape(str(og_title["content"])).strip()
         if not title and soup.title:
             title = soup.title.get_text(" ", strip=True)
@@ -540,7 +548,7 @@ class ArticleScraper:
 
         official_account = ""
         site_name = soup.find("meta", property="og:site_name")
-        if site_name and site_name.get("content"):
+        if isinstance(site_name, Tag) and site_name.get("content"):
             official_account = html.unescape(str(site_name["content"])).strip()
         if not official_account:
             host = (urlsplit(url).hostname or "web").lower()
@@ -548,15 +556,19 @@ class ArticleScraper:
 
         publish_time: str | None = None
         pub_meta = soup.find("meta", property="article:published_time")
-        if pub_meta and pub_meta.get("content"):
+        if isinstance(pub_meta, Tag) and pub_meta.get("content"):
             publish_time = str(pub_meta["content"]).strip()
         else:
             time_el = soup.find("time")
-            if time_el:
+            if isinstance(time_el, Tag):
                 dt_attr = time_el.get("datetime")
-                publish_time = str(dt_attr).strip() if dt_attr else time_el.get_text(" ", strip=True) or None
+                publish_time = (
+                    str(dt_attr).strip() if dt_attr else time_el.get_text(" ", strip=True) or None
+                )
 
-        container = soup.find("article") or soup.find("main") or soup.body or soup
+        container = soup.find("article") or soup.find("main") or soup.body
+        if not isinstance(container, Tag):
+            container = soup
         for unwanted in container.find_all(
             ["script", "style", "noscript", "nav", "footer", "header", "aside", "iframe"]
         ):

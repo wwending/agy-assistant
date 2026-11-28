@@ -119,16 +119,26 @@ def _make_tg_env(
         if method == "getFile":
             fid = payload["file_id"]
             if fid == "photo_large_id":
-                return httpx.Response(200, json={"ok": True, "result": {"file_path": "photos/file_42.jpg"}})
+                return httpx.Response(
+                    200, json={"ok": True, "result": {"file_path": "photos/file_42.jpg"}}
+                )
             if fid == "doc_pdf_id":
-                return httpx.Response(200, json={"ok": True, "result": {"file_path": "documents/paper_llm.pdf"}})
-            return httpx.Response(200, json={"ok": True, "result": {"file_path": f"files/{fid}.bin"}})
+                return httpx.Response(
+                    200, json={"ok": True, "result": {"file_path": "documents/paper_llm.pdf"}}
+                )
+            return httpx.Response(
+                200, json={"ok": True, "result": {"file_path": f"files/{fid}.bin"}}
+            )
 
         if method == "sendChatAction":
             return httpx.Response(200, json={"ok": True, "result": True})
 
         if method == "sendMessage":
-            if reject_html_once and payload.get("parse_mode") == "HTML" and not rejected_once_flag["done"]:
+            if (
+                reject_html_once
+                and payload.get("parse_mode") == "HTML"
+                and not rejected_once_flag["done"]
+            ):
                 rejected_once_flag["done"] = True
                 return httpx.Response(
                     400,
@@ -138,7 +148,11 @@ def _make_tg_env(
             return httpx.Response(200, json={"ok": True, "result": {"message_id": next_bot_msg_id}})
 
         if method == "editMessageText":
-            if reject_html_once and payload.get("parse_mode") == "HTML" and not rejected_once_flag["done"]:
+            if (
+                reject_html_once
+                and payload.get("parse_mode") == "HTML"
+                and not rejected_once_flag["done"]
+            ):
                 rejected_once_flag["done"] = True
                 return httpx.Response(
                     400,
@@ -193,7 +207,10 @@ def test_pure_url_detection_markdown_html_chunking_and_sanitization() -> None:
     assert "<code>inline_code</code>" in rendered
     assert '<a href="https://example.com?a=1&amp;b=2">链接</a>' in rendered
     assert "&lt;script&gt;alert(1)&lt;/script&gt;" in rendered
-    assert '<pre><code class="language-python">if x &lt; 10:\n    print(\'ok\')</code></pre>' in rendered
+    assert (
+        "<pre><code class=\"language-python\">if x &lt; 10:\n    print('ok')</code></pre>"
+        in rendered
+    )
 
     # Chunk splitting <= 3900 chars & reopening fenced code blocks across splits
     code_lines = [f"print('line_{i:04d}_{'x' * 60}')" for i in range(90)]
@@ -381,7 +398,9 @@ async def test_telegram_capture_recapture_callback_reenrich_and_reply_annotation
 
 async def test_telegram_q6_four_way_routing_streaming_chunks_and_media(tmp_path: Path) -> None:
     agy_calls: list[dict[str, Any]] = []
-    long_reply = ("这是一段超长的助手深度回复内容，包含详细的原理说明与术语对照。\n\n" * 160).strip()
+    long_reply = (
+        "这是一段超长的助手深度回复内容，包含详细的原理说明与术语对照。\n\n" * 160
+    ).strip()
     assert len(long_reply) > 4500
 
     async def fake_stream_runner(*, prompt: str, model: str, conversation_id: str | None, **_: Any):
@@ -588,7 +607,9 @@ async def test_telegram_q6_four_way_routing_streaming_chunks_and_media(tmp_path:
         )
         stream_calls = api_calls[calls_before:]
         assert any(m == "sendChatAction" and p["action"] == "typing" for m, p in stream_calls)
-        assert any(m == "sendMessage" and "✨ Assistant 正在思考..." in p["text"] for m, p in stream_calls)
+        assert any(
+            m == "sendMessage" and "✨ Assistant 正在思考..." in p["text"] for m, p in stream_calls
+        )
         edit_texts = [p["text"] for m, p in stream_calls if m == "editMessageText"]
         assert any("🔍 正在调用工具：wechat-kb.search_articles..." in t for t in edit_texts)
         # Final chunked reply: chunk 1 edited into draft, chunks 2..N sent as new sendMessage(s)
@@ -936,7 +957,9 @@ async def test_telegram_html_error_automatically_falls_back_to_plain_text(tmp_pa
         await bot._client.aclose()  # type: ignore[union-attr]
 
 
-async def test_telegram_notifies_user_with_retry_button_when_enrichment_fails(tmp_path: Path) -> None:
+async def test_telegram_notifies_user_with_retry_button_when_enrichment_fails(
+    tmp_path: Path,
+) -> None:
     bot, service, storage, api_calls, _, _ = _make_tg_env(tmp_path)
     service.enricher = AgyEnricher(
         service.settings,

@@ -10,14 +10,15 @@ import os
 import shutil
 import signal
 import sqlite3
+import sys
 import threading
 import time
-from collections.abc import AsyncIterable, Awaitable, Callable, Iterable
+from collections.abc import AsyncIterable, Awaitable, Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
 
 from app.config import Settings
 
@@ -81,7 +82,7 @@ _SUBPROCESS_STREAM_LIMIT = 4 * 1024 * 1024  # 4 MiB per NDJSON line
 
 
 def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+    return datetime.now(UTC).isoformat(timespec="seconds")
 
 
 @dataclass
@@ -147,15 +148,15 @@ def should_upgrade_to_deep(prompt: str) -> bool:
 def _lookup_posix_user(username: str) -> tuple[str, int | None]:
     """Return `(home_dir, uid)` for `username` on POSIX, with safe fallback."""
     fallback_home = f"/home/{username}"
-    if os.name == "nt":
-        return fallback_home, None
-    try:
-        import pwd
+    if sys.platform != "win32":
+        try:
+            import pwd
 
-        entry = pwd.getpwnam(username)
-        return entry.pw_dir or fallback_home, entry.pw_uid
-    except Exception:
-        return fallback_home, None
+            entry = pwd.getpwnam(username)
+            return entry.pw_dir or fallback_home, entry.pw_uid
+        except Exception:
+            pass
+    return fallback_home, None
 
 
 def should_run_as_agy_user(settings: Settings) -> bool:
@@ -185,9 +186,7 @@ def build_sanitized_env(
     """
     source = os.environ if base_env is None else base_env
     env: dict[str, str] = {
-        key: value
-        for key, value in source.items()
-        if key.upper() not in STRIPPED_SECRET_ENV_KEYS
+        key: value for key, value in source.items() if key.upper() not in STRIPPED_SECRET_ENV_KEYS
     }
 
     env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
@@ -300,7 +299,9 @@ def parse_stream_json_item(
     event_type = str(data.get("event") or "").strip()
 
     if event_type == "init":
-        init_obj = data.get("init") if isinstance(data.get("init"), dict) else {}
+        init_obj = data.get("init")
+        if not isinstance(init_obj, dict):
+            init_obj = {}
         conv_id = data.get("conversation_id") or init_obj.get("conversation_id")
         return (
             AgyStreamEvent(
@@ -312,8 +313,11 @@ def parse_stream_json_item(
         )
 
     if event_type == "step_update":
-        su = data.get("step_update") if isinstance(data.get("step_update"), dict) else data
-        tool_info = su.get("tool_info") if isinstance(su.get("tool_info"), dict) else {}
+        step_update = data.get("step_update")
+        su = step_update if isinstance(step_update, dict) else data
+        tool_info = su.get("tool_info")
+        if not isinstance(tool_info, dict):
+            tool_info = {}
         tool_name = str(su.get("tool_name") or tool_info.get("name") or "")
         text_delta = str(su.get("text_delta") or "")
         step_type = str(su.get("step_type") or "")
@@ -333,7 +337,8 @@ def parse_stream_json_item(
         )
 
     if event_type == "result":
-        res = data.get("result") if isinstance(data.get("result"), dict) else data
+        result = data.get("result")
+        res = result if isinstance(result, dict) else data
         conv_id = res.get("conversation_id") or data.get("conversation_id")
         return (
             AgyStreamEvent(
@@ -520,7 +525,7 @@ class AgyRunner:
         self._signal_process(proc, force=False)
         try:
             await asyncio.wait_for(proc.wait(), timeout=2.0)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             self._signal_process(proc, force=True)
             try:
                 await asyncio.wait_for(proc.wait(), timeout=2.0)
@@ -532,7 +537,7 @@ class AgyRunner:
     def _signal_process(proc: asyncio.subprocess.Process, *, force: bool) -> None:
         if proc.returncode is not None:
             return
-        if os.name != "nt":
+        if sys.platform != "win32":
             sig = signal.SIGKILL if force else signal.SIGINT
             try:
                 pgid = os.getpgid(proc.pid)
@@ -613,9 +618,7 @@ class AgyRunner:
             "conversation_id": conversation_id,
         }
 
-        has_varkw = any(
-            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-        )
+        has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
         has_varargs = any(
             p.kind == inspect.Parameter.VAR_POSITIONAL for p in sig.parameters.values()
         )
@@ -633,9 +636,7 @@ class AgyRunner:
                 )
             ]
             kw_only_params = [
-                p
-                for p in sig.parameters.values()
-                if p.kind == inspect.Parameter.KEYWORD_ONLY
+                p for p in sig.parameters.values() if p.kind == inspect.Parameter.KEYWORD_ONLY
             ]
             if all(p.name in all_kwargs for p in positional_params + kw_only_params) and (
                 positional_params or kw_only_params
@@ -666,9 +667,7 @@ class AgyRunner:
             for chunk in outcome:
                 yield chunk
         else:
-            raise TypeError(
-                f"Unsupported stream_runner return type: {type(outcome).__name__}"
-            )
+            raise TypeError(f"Unsupported stream_runner return type: {type(outcome).__name__}")
 
     async def _run_cli_turn(
         self,
@@ -752,7 +751,9 @@ class AgyRunner:
         # Real subprocess execution
         cwd_str: str | None = str(workspace) if workspace.exists() else None
         subprocess_kwargs: dict[str, Any] = {
-            "stdin": asyncio.subprocess.PIPE if compact_prompt is None else asyncio.subprocess.DEVNULL,
+            "stdin": asyncio.subprocess.PIPE
+            if compact_prompt is None
+            else asyncio.subprocess.DEVNULL,
             "stdout": asyncio.subprocess.PIPE,
             "stderr": asyncio.subprocess.PIPE,
             "env": env,
@@ -835,12 +836,12 @@ class AgyRunner:
         hard_timeout = max(5, int(self.settings.agy_turn_timeout_seconds)) + 15
         try:
             await asyncio.wait_for(_stream_stdout(), timeout=hard_timeout)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             timed_out = True
             self._signal_process(proc, force=False)
             try:
                 await asyncio.wait_for(proc.wait(), timeout=2.0)
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 self._signal_process(proc, force=True)
                 try:
                     await asyncio.wait_for(proc.wait(), timeout=2.0)
@@ -895,13 +896,13 @@ class AgyRunner:
         was_cancelled: bool,
     ) -> AgyTurnResult:
         if result_payload is not None:
-            usage = (
-                result_payload.get("usage")
-                if isinstance(result_payload.get("usage"), dict)
-                else {}
-            )
+            usage = result_payload.get("usage")
+            if not isinstance(usage, dict):
+                usage = {}
             conv_id = result_payload.get("conversation_id") or fallback_conv_id
-            status = str(result_payload.get("status") or ("INTERRUPTED" if was_cancelled else "SUCCESS"))
+            status = str(
+                result_payload.get("status") or ("INTERRUPTED" if was_cancelled else "SUCCESS")
+            )
             if was_cancelled and status == "SUCCESS":
                 status = "INTERRUPTED"
             response = result_payload.get("response")
@@ -982,9 +983,7 @@ class AgyRunner:
                     resolve_model_name(model_override, self.settings.agy_routine_model)
                     if model_override
                     else (
-                        self.settings.agy_deep_model
-                        if force_deep
-                        else self.settings.agy_chat_model
+                        self.settings.agy_deep_model if force_deep else self.settings.agy_chat_model
                     )
                 )
                 return await self._run_cli_turn(

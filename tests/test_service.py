@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import sqlite3
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from app.config import Settings
@@ -94,7 +94,9 @@ async def test_capture_enrichment_worker_and_recapture_resonance(tmp_path: Path)
         await service.stop_worker()
 
 
-async def test_annotation_binding_reply_historical_window_and_outside_window(tmp_path: Path) -> None:
+async def test_annotation_binding_reply_historical_window_and_outside_window(
+    tmp_path: Path,
+) -> None:
     data_dir = tmp_path / "data"
     settings = Settings(data_dir=data_dir, annotation_window_minutes=10)
     storage = ArticleStorage(data_dir)
@@ -104,7 +106,16 @@ async def test_annotation_binding_reply_historical_window_and_outside_window(tmp
         settings=settings,
         storage=storage,
         scraper=scraper,
-        enricher=CodexEnricher(settings, runner=lambda p: {"summary": "", "key_takeaways": [], "tags": [], "reuse_contexts": [], "topic": ""}),
+        enricher=CodexEnricher(
+            settings,
+            runner=lambda p: {
+                "summary": "",
+                "key_takeaways": [],
+                "tags": [],
+                "reuse_contexts": [],
+                "topic": "",
+            },
+        ),
     )
 
     # Capture Article A and link Telegram message IDs 101 (user) and 102 (bot)
@@ -139,9 +150,11 @@ async def test_annotation_binding_reply_historical_window_and_outside_window(tmp
 
     # 2) Pure text within 10-minute window binds to the latest captured Article (Article B)
     # Force Article B's last_captured_at to be strictly later than Article A in case same second
-    future_iso = (datetime.now(timezone.utc) + timedelta(seconds=2)).isoformat(timespec="seconds")
+    future_iso = (datetime.now(UTC) + timedelta(seconds=2)).isoformat(timespec="seconds")
     with sqlite3.connect(str(storage.db_path)) as conn:
-        conn.execute("UPDATE articles SET last_captured_at = ? WHERE id = ?", (future_iso, cap_b.article.id))
+        conn.execute(
+            "UPDATE articles SET last_captured_at = ? WHERE id = ?", (future_iso, cap_b.article.id)
+        )
         conn.commit()
 
     bound_b, ann_b = service.add_annotation_by_reply_or_window(
@@ -154,7 +167,7 @@ async def test_annotation_binding_reply_historical_window_and_outside_window(tmp
     assert ann_b.content == "刚看完这篇文章B的即时想法"
 
     # 3) Outside 10-minute window -> unbound (None, None)
-    old_iso = (datetime.now(timezone.utc) - timedelta(minutes=25)).isoformat(timespec="seconds")
+    old_iso = (datetime.now(UTC) - timedelta(minutes=25)).isoformat(timespec="seconds")
     with sqlite3.connect(str(storage.db_path)) as conn:
         conn.execute("UPDATE articles SET last_captured_at = ?", (old_iso,))
         conn.commit()
