@@ -1,6 +1,6 @@
 ## Linked Issue / 关联 Issue
 
-Closes #<issue-number>
+Refs #<issue-number>
 
 ## Summary / 变更摘要
 
@@ -18,7 +18,7 @@ Closes #<issue-number>
 
 ## Quality Gates / 本地质量校验
 
-Run and verify all local checks before requesting review:
+Run all local checks before opening or updating the Draft PR. Record any confirmed baseline or environment failure and what was verified. Verify all checks pass before requesting review.
 
 - [ ] `ruff check .` passes with no warnings/errors
 - [ ] `ruff format --check .` passes

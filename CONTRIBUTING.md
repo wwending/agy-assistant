@@ -8,7 +8,7 @@ Thank you for contributing to **agy-assistant**! This guide defines our collabor
 
 We follow **GitHub Flow** with an **Issue-first** rule:
 
-1. **Start with an Issue**: Before writing code for any non-trivial change, open or claim an Issue using the templates in `.github/ISSUE_TEMPLATE/`:
+1. **Start with an Issue.** After the requirement is agreed, reuse or open an Issue before the first edit. Apply this to every repository change, including README-only changes. Use the [issue tracker guide](docs/agents/issue-tracker.md) for issue lookup, creation, and local tracking if GitHub is unavailable. Issue templates in `.github/ISSUE_TEMPLATE/` cover these cases.
    - **Bug Report** for defects or regressions
    - **Feature Request** for enhancements or new integrations
    - **RFC / ADR Proposal** for architectural changes, schema changes, or new domain terms
@@ -18,8 +18,8 @@ We follow **GitHub Flow** with an **Issue-first** rule:
      - `chore/issue-1-engineering-ci-foundation`
      - `feat/issue-2-multi-channel-core`
      - `fix/issue-14-token-refresh-race`
-3. **Keep PRs focused**: One Issue per PR where practical. Link the Issue in the PR description using `Closes #<number>`.
-4. **CI & Review before merge**: Every PR targeting `main` must pass all CI checks (`.github/workflows/ci.yml`) before merging.
+3. **Open a Draft PR.** Keep each PR focused on one Issue where practical. Push the task branch, open or update the Draft PR, and link the Issue in the description using `Refs #<number>`. Follow CI for the latest pushed commit.
+4. **CI, review, and acceptance.** Every PR targeting `main` must pass the checks in `.github/workflows/ci.yml` before merging. The owner decides when to merge and closes the Issue after acceptance.
 
 ---
 
@@ -94,7 +94,7 @@ mypy app
 pytest -v --cov=app --cov-report=term-missing
 ```
 
-All four commands must exit with status `0` before opening or updating a PR.
+Run all four commands before opening or updating a Draft PR. Fix failures introduced by the change. A confirmed base-branch or environment failure may accompany a Draft PR if the description records the failing check, the evidence for the cause, and what was verified. All four checks must pass before requesting review.
 
 ---
 
