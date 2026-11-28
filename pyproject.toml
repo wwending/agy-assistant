@@ -22,6 +22,8 @@ dependencies = [
     "itsdangerous>=2.2.0",
     "markdown>=3.6",
     "pyyaml>=6.0.1",
+    "cryptography>=42.0",
+    "segno>=1.6",
 ]
 
 [project.optional-dependencies]
