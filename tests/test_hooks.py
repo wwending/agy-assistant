@@ -20,7 +20,7 @@ BEIJING_TZ = timezone(timedelta(hours=8))
 def _run_hook(script: Path, payload: str | dict[str, Any]) -> tuple[int, dict[str, Any], str]:
     stdin_text = payload if isinstance(payload, str) else json.dumps(payload, ensure_ascii=False)
     proc = subprocess.run(
-        [sys.executable, str(script)],
+        [sys.executable, "-X", "utf8", str(script)],
         input=stdin_text,
         text=True,
         encoding="utf-8",
