@@ -4,6 +4,8 @@ from contextlib import asynccontextmanager
 
 import httpx
 import pytest
+from websockets.exceptions import ConnectionClosedError
+from websockets.frames import Close
 
 from app.channels import (
     QQAuthError,
@@ -55,6 +57,20 @@ async def test_token_cache_refresh_and_concurrent_fetch():
         assert await tokens.get_token(force_refresh=True) == "token-4"
         await tokens.aclose()
         assert not client.is_closed
+
+
+async def test_conditional_token_invalidation_normalizes_authorization():
+    def respond(request):
+        return httpx.Response(200, json={"access_token": TOKEN, "expires_in": 7200})
+
+    async with http_client(respond) as client:
+        tokens = QQTokenManager("app", SECRET, http_client=client)
+        await tokens.get_token()
+        expires_at = tokens._expires_at
+        tokens.invalidate(" QQBot stale-token ")
+        assert (tokens._token, tokens._expires_at) == (TOKEN, expires_at)
+        tokens.invalidate(f"  qQbOt   {TOKEN}  ")
+        assert (tokens._token, tokens._expires_at) == (None, 0.0)
 
 
 @pytest.mark.parametrize(
@@ -181,6 +197,85 @@ async def test_sender_retries_unauthorized_once_with_same_sequence(retry_status,
     assert SECRET not in caplog.text and TOKEN not in caplog.text
 
 
+@pytest.mark.parametrize("late_path", ["/gateway", "/v2/users/person/messages"])
+async def test_delayed_401_reuses_token_refreshed_by_concurrent_request(late_path):
+    token_requests = 0
+    late_request_started = asyncio.Event()
+    release_late_request = asyncio.Event()
+    headers = {}
+
+    async def respond(request):
+        nonlocal token_requests
+        if request.url.path == "/app/getAppAccessToken":
+            token_requests += 1
+            return httpx.Response(
+                200, json={"access_token": f"{TOKEN}-{token_requests}", "expires_in": 7200}
+            )
+        path = request.url.path
+        authorization = request.headers["Authorization"]
+        headers.setdefault(path, []).append(authorization)
+        if authorization == f"QQBot {TOKEN}-1":
+            if path == late_path:
+                late_request_started.set()
+                await release_late_request.wait()
+            return httpx.Response(401)
+        return httpx.Response(200, json={"url": WSS} if path == "/gateway" else {"id": "sent"})
+
+    async def dispatch(event, payload):
+        pass
+
+    async with http_client(respond) as client:
+        tokens = QQTokenManager("app", SECRET, http_client=client)
+        gateway = QQGatewayClient(
+            token_manager=tokens,
+            api_base_url=API,
+            http_client=client,
+            intents=0,
+            on_dispatch=dispatch,
+        )
+        sender = QQMessageSender(token_manager=tokens, api_base_url=API, http_client=client)
+        operations = {
+            "/gateway": (gateway._discover, WSS),
+            "/v2/users/person/messages": (
+                lambda: sender.send_c2c_message("person", "hello"),
+                "sent",
+            ),
+        }
+        late_operation, late_result = operations.pop(late_path)
+        early_operation, early_result = next(iter(operations.values()))
+        async with asyncio.TaskGroup() as tasks:
+            late = tasks.create_task(late_operation())
+            await asyncio.wait_for(late_request_started.wait(), 2)
+            assert await asyncio.wait_for(early_operation(), 2) == early_result
+            release_late_request.set()
+            assert await asyncio.wait_for(late, 2) == late_result
+
+    assert token_requests == 2
+    assert len(headers) == 2
+    assert all(values == [f"QQBot {TOKEN}-1", f"QQBot {TOKEN}-2"] for values in headers.values())
+
+
+@pytest.mark.parametrize("code", [0, True, "123", 123])
+async def test_sender_checks_integer_api_error_codes_in_success_response(code):
+    def respond(request):
+        if request.url.host == "bots.qq.com":
+            return httpx.Response(200, json={"access_token": TOKEN, "expires_in": 7200})
+        return httpx.Response(200, json={"id": "sent", "code": code, "message": SECRET})
+
+    async with http_client(respond) as client:
+        sender = QQMessageSender(
+            token_manager=QQTokenManager("app", SECRET, http_client=client),
+            api_base_url=API,
+            http_client=client,
+        )
+        if type(code) is int and code != 0:
+            with pytest.raises(QQSendError, match="123") as failure:
+                await sender.send_c2c_message("person", "hello")
+            assert SECRET not in str(failure.value)
+        else:
+            assert await sender.send_c2c_message("person", "hello") == "sent"
+
+
 @pytest.mark.parametrize("failure", ["auth", "http", "network"])
 async def test_proactive_failures_return_false_without_logging_credentials(failure, caplog):
     def respond(request):
@@ -204,11 +299,13 @@ async def test_proactive_failures_return_false_without_logging_credentials(failu
 
 
 class FakeWebSocket:
-    def __init__(self):
+    def __init__(self, send_hello=True):
         self.inbound = asyncio.Queue()
         self.outbound = asyncio.Queue()
         self.closed = asyncio.Event()
-        self.feed(10, d={"heartbeat_interval": 10000})
+        self.close_code = None
+        if send_hello:
+            self.feed(10, d={"heartbeat_interval": 10000})
 
     def feed(self, op, **fields):
         self.inbound.put_nowait(json.dumps({"op": op, **fields}))
@@ -217,6 +314,8 @@ class FakeWebSocket:
         frame = await self.inbound.get()
         if frame is None:
             raise OSError(f"socket closed: {TOKEN}")
+        if isinstance(frame, Exception):
+            raise frame
         return frame
 
     async def send(self, payload):
@@ -231,10 +330,11 @@ class FakeWebSocket:
 
 
 class GatewayHarness:
-    def __init__(self, client, handler):
+    def __init__(self, client, handler, **gateway_options):
         self.connections = asyncio.Queue()
         self.heartbeat_timers = asyncio.Queue()
         self.backoffs = asyncio.Queue()
+        self.send_hello = True
         self.gateway = QQGatewayClient(
             token_manager=QQTokenManager("app", SECRET, http_client=client),
             api_base_url=API,
@@ -247,12 +347,13 @@ class GatewayHarness:
             max_backoff_seconds=3,
             jitter_ratio=0.25,
             rng=lambda: 0.5,
+            **gateway_options,
         )
 
     @asynccontextmanager
     async def connect(self, url):
         assert url == WSS
-        ws = FakeWebSocket()
+        ws = FakeWebSocket(self.send_hello)
         await self.connections.put(ws)
         yield ws
 
@@ -373,6 +474,64 @@ async def test_gateway_zombie_reconnects_and_resumes(gateway_harness, caplog):
         "op": 6,
         "d": {"token": f"QQBot {TOKEN}-2", "session_id": "session", "seq": 9},
     }
+
+
+@pytest.mark.parametrize("code", [4006, 4007, 4900, 4913])
+async def test_gateway_close_code_invalidates_session(gateway_harness, code):
+    harness, *_ = gateway_harness
+    ws = await harness.connection()
+    assert (await ws.sent())["op"] == 2
+    ws.feed(0, t="READY", s=9, d={"session_id": "session"})
+    if code == 4900:
+        ws.close_code = code
+        ws.feed(7)
+    else:
+        ws.inbound.put_nowait(ConnectionClosedError(Close(code, ""), None))
+        await harness.advance_backoff()
+    next_ws = await harness.connection()
+    assert (await next_ws.sent())["op"] == 2
+    assert harness.gateway._session_id is None and harness.gateway._last_seq is None
+
+
+@pytest.mark.parametrize("code", [4914, 4915])
+async def test_gateway_terminal_close_code_stops_reconnecting(gateway_harness, code, caplog):
+    harness, *_ = gateway_harness
+    ws = await harness.connection()
+    assert (await ws.sent())["op"] == 2
+    ws.inbound.put_nowait(ConnectionClosedError(Close(code, ""), None))
+    await asyncio.wait_for(asyncio.shield(harness.gateway._task), 2)
+    assert harness.gateway._stopping.is_set()
+    assert harness.connections.empty() and harness.backoffs.empty()
+    assert any(
+        record.levelname == "ERROR" and str(code) in record.message for record in caplog.records
+    )
+
+
+async def test_gateway_hello_timeout_closes_socket_and_reconnects(caplog):
+    def respond(request):
+        if request.url.path == "/gateway":
+            return httpx.Response(200, json={"url": WSS})
+        return httpx.Response(200, json={"access_token": TOKEN, "expires_in": 7200})
+
+    async def dispatch(event, payload):
+        pass
+
+    async with http_client(respond) as client:
+        harness = GatewayHarness(client, dispatch, hello_timeout_seconds=0.05)
+        harness.send_hello = False
+        await harness.gateway.start()
+        try:
+            stalled = await harness.connection()
+            stalled.feed(11)
+            await asyncio.wait_for(stalled.closed.wait(), 2)
+            assert stalled.outbound.empty()
+            assert "Hello" in caplog.text
+            harness.send_hello = True
+            await harness.advance_backoff()
+            restarted = await harness.connection()
+            assert (await restarted.sent())["op"] == 2
+        finally:
+            await harness.gateway.stop()
 
 
 async def test_gateway_reconnect_invalid_session_and_backoff_reset(gateway_harness):

@@ -96,7 +96,13 @@ class QQTokenManager:
     async def authorization_header(self, *, force_refresh: bool = False) -> str:
         return f"QQBot {await self.get_token(force_refresh=force_refresh)}"
 
-    def invalidate(self) -> None:
+    def invalidate(self, expected_token: str | None = None) -> None:
+        if expected_token is not None:
+            expected_token = expected_token.strip()
+            if expected_token.lower().startswith("qqbot "):
+                expected_token = expected_token[len("QQBot ") :].strip()
+            if self._token != expected_token:
+                return
         self._token = None
         self._expires_at = 0.0
 

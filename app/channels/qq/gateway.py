@@ -56,6 +56,7 @@ class QQGatewayClient:
         max_backoff_seconds: float = 60.0,
         jitter_ratio: float = 0.25,
         max_missed_acks: int = 2,
+        hello_timeout_seconds: float = 30.0,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         rng: Callable[[], float] = random.random,
         shard: tuple[int, int] = (0, 1),
@@ -72,6 +73,7 @@ class QQGatewayClient:
         self._backoff = self._initial_backoff
         self._jitter = jitter_ratio
         self._max_missed_acks = max_missed_acks
+        self._hello_timeout_seconds = hello_timeout_seconds
         self._sleep = sleep
         self._rng = rng
         self._shard = shard
@@ -119,8 +121,8 @@ class QQGatewayClient:
                 self._gateway_url, headers={"Authorization": authorization}
             )
             if response.status_code == 401:
-                self._tokens.invalidate()
-                authorization = await self._tokens.authorization_header(force_refresh=True)
+                self._tokens.invalidate(authorization)
+                authorization = await self._tokens.authorization_header()
                 response = await self._http.get(
                     self._gateway_url, headers={"Authorization": authorization}
                 )
@@ -145,12 +147,29 @@ class QQGatewayClient:
             except QQGatewayError as error:
                 logger.warning("%s", error)
             else:
+                ws: _WebSocket | None = None
+                close_code = None
+                reconnect_immediately = False
                 try:
-                    async with self._ws_connect(url) as ws:
-                        if await self._run_connection(ws):
-                            continue  # Op 7 requests an immediate reconnect.
-                except Exception:
+                    async with self._ws_connect(url) as socket:
+                        ws = socket
+                        reconnect_immediately = await self._run_connection(ws)
+                except Exception as exc:
+                    close_code = getattr(getattr(exc, "rcvd", None), "code", None) or getattr(
+                        exc, "code", None
+                    )
                     logger.warning("QQ gateway connection interrupted")
+                close_code = close_code or getattr(ws, "close_code", None)
+                if isinstance(close_code, int):
+                    if close_code in (4914, 4915):
+                        logger.error("QQ gateway closed with terminal code %d", close_code)
+                        self._stopping.set()
+                        break
+                    if close_code in (4006, 4007) or 4900 <= close_code <= 4913:
+                        self._session_id = None
+                        self._last_seq = None
+                if reconnect_immediately:
+                    continue  # Op 7 requests an immediate reconnect.
             if not self._stopping.is_set():
                 delay = min(self._max_backoff, self._backoff * (1 + self._jitter * self._rng()))
                 self._backoff = min(self._max_backoff, self._backoff * 2)
@@ -160,9 +179,21 @@ class QQGatewayClient:
         self._ws = ws
         self._awaiting_ack = False
         self._missed_acks = 0
+        clock = asyncio.get_running_loop().time
+        hello_deadline = clock() + self._hello_timeout_seconds
         try:
             while not self._stopping.is_set():
-                frame = json.loads(await ws.recv())
+                if self._heartbeat_task is None:
+                    try:
+                        message = await asyncio.wait_for(
+                            ws.recv(), timeout=hello_deadline - clock()
+                        )
+                    except TimeoutError:
+                        logger.warning("QQ gateway timed out waiting for Hello")
+                        return False
+                else:
+                    message = await ws.recv()
+                frame = json.loads(message)
                 op = frame["op"]
                 data = frame.get("d")
                 if op == 10 and self._heartbeat_task is None:

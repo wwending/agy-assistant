@@ -57,7 +57,9 @@ class QQMessageSender:
             self._sequences.popitem(last=False)
         return seq
 
-    async def _post(self, scope: str, openid: str, payload: dict[str, str | int]) -> httpx.Response:
+    async def _post(
+        self, scope: str, openid: str, payload: dict[str, str | int]
+    ) -> dict[str, object] | None:
         if not openid or openid in {".", ".."}:
             raise QQSendError("Invalid QQ message destination")
         try:
@@ -69,8 +71,8 @@ class QQMessageSender:
                 url, headers={"Authorization": authorization}, json=payload, timeout=self._timeout
             )
             if response.status_code == 401:
-                self._tokens.invalidate()
-                authorization = await self._tokens.authorization_header(force_refresh=True)
+                self._tokens.invalidate(authorization)
+                authorization = await self._tokens.authorization_header()
                 response = await self._http.post(
                     url,
                     headers={"Authorization": authorization},
@@ -83,7 +85,16 @@ class QQMessageSender:
             raise QQSendError("QQ message request failed") from None
         if not response.is_success:
             raise QQSendError(f"QQ message request returned HTTP {response.status_code}")
-        return response
+        try:
+            body = response.json()
+        except (ValueError, RecursionError):
+            return None
+        if not isinstance(body, dict):
+            return None
+        code = body.get("code")
+        if type(code) is int and code != 0:
+            raise QQSendError(f"QQ message request returned error code {code}")
+        return body
 
     async def _send_message(
         self, scope: str, openid: str, text: str, msg_id: str | None, msg_seq: int | None
@@ -91,12 +102,8 @@ class QQMessageSender:
         payload: dict[str, str | int] = {"content": text, "msg_type": 0}
         if msg_id:
             payload.update(msg_id=msg_id, msg_seq=self._reserve_seq(msg_id, msg_seq))
-        response = await self._post(scope, openid, payload)
-        try:
-            result = response.json()
-        except (ValueError, RecursionError):
-            return None
-        message_id = result.get("id") if isinstance(result, dict) else None
+        result = await self._post(scope, openid, payload)
+        message_id = result.get("id") if result is not None else None
         return str(message_id) if message_id is not None else None
 
     async def send_c2c_message(

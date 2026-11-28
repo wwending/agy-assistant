@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import logging
 import re
+import time
+from collections import OrderedDict
+from collections.abc import Callable
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any
 
@@ -42,8 +45,9 @@ def _identifier(value: object) -> str:
 
 def _destination(session_key: str) -> tuple[str, str]:
     channel, scope, openid = parse_session_key(session_key)
+    scope = (scope or "").lower()
     if (
-        channel != "qq"
+        channel.lower() != "qq"
         or scope not in ("c2c", "group")
         or not _TARGET.fullmatch(openid)
         or openid in {".", ".."}
@@ -86,9 +90,18 @@ class QQChannel(Channel):
         gateway: QQGatewayClient | None = None,
         http_client: httpx.AsyncClient | None = None,
         ws_connect: WebSocketConnector | None = None,
+        dedup_ttl_seconds: float = 300.0,
+        dedup_max_entries: int = 2048,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
+        if dedup_ttl_seconds <= 0 or dedup_max_entries <= 0:
+            raise ValueError("QQ message deduplication TTL and size must be positive")
         self._settings = settings
         self._router = router
+        self._dedup_ttl = dedup_ttl_seconds
+        self._dedup_max_entries = dedup_max_entries
+        self._clock = clock
+        self._seen_message_ids: OrderedDict[str, float] = OrderedDict()
         self._active_reply: ContextVar[tuple[str, str | None] | None] = ContextVar(
             "qq_active_reply", default=None
         )
@@ -140,6 +153,17 @@ class QQChannel(Channel):
                 if self._owns_tokens:
                     await self._tokens.aclose()
 
+    def _is_duplicate(self, message_id: str) -> bool:
+        now = self._clock()
+        seen = self._seen_message_ids
+        while seen and now - next(iter(seen.values())) >= self._dedup_ttl:
+            seen.popitem(last=False)
+        duplicate = seen.pop(message_id, None) is not None
+        seen[message_id] = now
+        if len(seen) > self._dedup_max_entries:
+            seen.popitem(last=False)
+        return duplicate
+
     async def handle_gateway_event(self, event_type: str, payload: dict[str, Any]) -> None:
         if event_type == "GROUP_AT_MESSAGE_CREATE" and not self._settings.qq_allow_group_chat:
             return
@@ -166,6 +190,9 @@ class QQChannel(Channel):
         else:
             return
 
+        message_id = _identifier(payload.get("id"))
+        if message_id and self._is_duplicate(message_id):
+            return
         inbound = InboundMessage(
             channel=self.name,
             session_key=make_session_key(self.name, chat_id, scope),
@@ -173,7 +200,7 @@ class QQChannel(Channel):
             chat_id=chat_id,
             chat_type=chat_type,
             text=text,
-            message_id=_identifier(payload.get("id")) or None,
+            message_id=message_id or None,
             attachments=_attachments(payload.get("attachments")),
             urls=extract_urls(text),
             raw=payload,
@@ -210,18 +237,29 @@ class QQChannel(Channel):
     async def send_proactive(self, session_key: str, text: str) -> bool:
         try:
             scope, openid = _destination(session_key)
+        except (TypeError, ValueError):
+            return False
+        if scope == "c2c":
+            allowed = openid in self._settings.allowed_qq_users
+        else:
+            allowed = (
+                self._settings.qq_allow_group_chat and openid in self._settings.allowed_qq_groups
+            )
+        if not allowed:
+            logger.warning("QQ proactive delivery denied by %s allowlist settings", scope)
+            return False
+        try:
             chunks = self._chunks(text)
         except (TypeError, ValueError):
             return False
         send = (
             self._sender.send_proactive_c2c if scope == "c2c" else self._sender.send_proactive_group
         )
-        delivered = True
         for chunk in chunks:
             try:
                 if not await send(openid, chunk):
-                    delivered = False
+                    return False
             except Exception:
                 logger.warning("QQ proactive delivery failed")
-                delivered = False
-        return delivered
+                return False
+        return True

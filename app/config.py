@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -27,7 +28,7 @@ class Settings(BaseSettings):
     telegram_bot_token: str = ""
     allowed_telegram_user_ids: str = ""
     qq_bot_app_id: str = ""
-    qq_bot_app_secret: str = ""
+    qq_bot_app_secret: str = Field(default="", repr=False)
     qq_bot_sandbox: bool = False
     allowed_qq_user_openids: str = ""
     qq_allow_group_chat: bool = False
