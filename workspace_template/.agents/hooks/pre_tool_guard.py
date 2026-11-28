@@ -25,6 +25,8 @@ SENSITIVE_PATTERNS: list[tuple[re.Pattern[str], str]] = [
         "Blocked access to .env secret file",
     ),
     (re.compile(r"\bTELEGRAM_BOT_TOKEN\b"), "Blocked reference to TELEGRAM_BOT_TOKEN"),
+    (re.compile(r"\bQQ_BOT_APP_SECRET\b"), "Blocked reference to QQ_BOT_APP_SECRET"),
+    (re.compile(r"\bQQ_BOT_APP_ID\b"), "Blocked reference to QQ_BOT_APP_ID"),
     (re.compile(r"\bWEB_PASSWORD\b"), "Blocked reference to WEB_PASSWORD"),
     (re.compile(r"\bSESSION_SECRET\b"), "Blocked reference to SESSION_SECRET"),
     (re.compile(r"\bMCP_BEARER_TOKEN\b"), "Blocked reference to MCP_BEARER_TOKEN"),

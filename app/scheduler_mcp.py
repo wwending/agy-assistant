@@ -9,6 +9,7 @@ from typing import Any
 from fastapi import APIRouter, Request, Response
 from fastapi.responses import JSONResponse
 
+from app.agy_runner import normalize_session_key
 from app.config import Settings
 from app.mcp_server import (
     MCP_PROTOCOL_VERSION,
@@ -42,6 +43,10 @@ SCHEDULER_MCP_TOOLS: list[dict[str, Any]] = [
                     "type": "integer",
                     "description": "Optional Telegram chat ID filter.",
                 },
+                "target_session_key": {
+                    "type": "string",
+                    "description": "Optional session key filter.",
+                },
             },
             "additionalProperties": False,
         },
@@ -74,7 +79,11 @@ SCHEDULER_MCP_TOOLS: list[dict[str, Any]] = [
                 },
                 "chat_id": {
                     "type": "integer",
-                    "description": "Optional target Telegram chat ID (defaults to primary allowed user).",
+                    "description": "Optional target Telegram chat ID.",
+                },
+                "target_session_key": {
+                    "type": "string",
+                    "description": "Optional destination session key. Defaults to the originating session or primary allowed Telegram user.",
                 },
             },
             "required": ["name", "prompt"],
@@ -108,7 +117,11 @@ SCHEDULER_MCP_TOOLS: list[dict[str, Any]] = [
                 },
                 "chat_id": {
                     "type": "integer",
-                    "description": "Optional target Telegram chat ID (defaults to primary allowed user).",
+                    "description": "Optional target Telegram chat ID.",
+                },
+                "target_session_key": {
+                    "type": "string",
+                    "description": "Optional destination session key. Defaults to the originating session or primary allowed Telegram user.",
                 },
             },
             "required": ["name", "schedule", "prompt"],
@@ -233,24 +246,36 @@ class SchedulerMCPHandler:
             return None
         return _jsonrpc_error(req_id, -32601, f"Method not found: {method}")
 
-    def _resolve_chat_id(self, args: dict[str, Any]) -> int | None:
-        raw_chat_id = args.get("chat_id")
-        if raw_chat_id is not None:
-            try:
-                return int(raw_chat_id)
-            except (TypeError, ValueError) as exc:
-                raise ValueError("'chat_id' must be an integer") from exc
-        return self.scheduler.default_chat_id
+    @staticmethod
+    def _explicit_target_session_key(args: dict[str, Any]) -> str | None:
+        if "target_session_key" in args:
+            target = args["target_session_key"]
+            if not isinstance(target, str) or not target.strip():
+                raise ValueError("'target_session_key' must be a non-empty string")
+            return normalize_session_key(target)
+        if "chat_id" in args:
+            chat_id = args["chat_id"]
+            if not isinstance(chat_id, int) or isinstance(chat_id, bool):
+                raise ValueError("'chat_id' must be an integer")
+            return normalize_session_key(chat_id)
+        return None
+
+    def _resolve_target_session_key(self, args: dict[str, Any]) -> str | None:
+        target = self._explicit_target_session_key(args)
+        if target is not None:
+            return target
+        active_session_key = self.scheduler.runner.active_session_key
+        if isinstance(active_session_key, str) and active_session_key.strip():
+            return normalize_session_key(active_session_key)
+        return self.scheduler.default_session_key
 
     def _call_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
         if name == "list_scheduled_jobs":
-            chat_id: int | None = None
-            if args.get("chat_id") is not None:
-                try:
-                    chat_id = int(args["chat_id"])
-                except (TypeError, ValueError):
-                    return _tool_error("'chat_id' must be an integer")
-            jobs = self.scheduler.list_jobs(chat_id=chat_id)
+            try:
+                target_session_key = self._explicit_target_session_key(args)
+            except ValueError as exc:
+                return _tool_error(str(exc))
+            jobs = self.scheduler.list_jobs(target_session_key=target_session_key)
             return _tool_success(
                 {
                     "jobs": [_serialize_job(job) for job in jobs],
@@ -267,12 +292,12 @@ class SchedulerMCPHandler:
                 return _tool_error("'prompt' must be a non-empty string")
 
             try:
-                target_chat_id = self._resolve_chat_id(args)
+                target_session_key = self._resolve_target_session_key(args)
             except ValueError as exc:
                 return _tool_error(str(exc))
-            if target_chat_id is None:
+            if target_session_key is None:
                 return _tool_error(
-                    "No Telegram chat_id available; configure ALLOWED_TELEGRAM_USER_IDS or pass chat_id."
+                    "No target session available. Pass target_session_key or chat_id, or configure ALLOWED_TELEGRAM_USER_IDS."
                 )
 
             run_at = args.get("run_at")
@@ -294,7 +319,7 @@ class SchedulerMCPHandler:
 
             try:
                 job = self.scheduler.add_once_job(
-                    chat_id=target_chat_id,
+                    target_session_key=target_session_key,
                     name=job_name.strip(),
                     run_at_iso=run_at_iso,
                     prompt=prompt.strip(),
@@ -320,17 +345,17 @@ class SchedulerMCPHandler:
                 return _tool_error("'model' must be a string")
 
             try:
-                target_chat_id = self._resolve_chat_id(args)
+                target_session_key = self._resolve_target_session_key(args)
             except ValueError as exc:
                 return _tool_error(str(exc))
-            if target_chat_id is None:
+            if target_session_key is None:
                 return _tool_error(
-                    "No Telegram chat_id available; configure ALLOWED_TELEGRAM_USER_IDS or pass chat_id."
+                    "No target session available. Pass target_session_key or chat_id, or configure ALLOWED_TELEGRAM_USER_IDS."
                 )
 
             try:
                 job = self.scheduler.add_cron_job(
-                    chat_id=target_chat_id,
+                    target_session_key=target_session_key,
                     name=job_name.strip(),
                     cron_expr=schedule.strip(),
                     prompt=prompt.strip(),

@@ -18,6 +18,7 @@ class Settings(BaseSettings):
     )
 
     data_dir: Path = Path("./data")
+    plugins_dir: Path = Path("./plugins")
     public_base_url: str = "https://kb.example.com"
     assistant_name: str = "Assistant"
     web_password: str = "change-me"
@@ -60,6 +61,17 @@ class Settings(BaseSettings):
             except ValueError:
                 continue
         return ids
+
+    @property
+    def primary_telegram_session_key(self) -> str | None:
+        """Return the session key for the first valid configured Telegram user ID."""
+        for part in self.allowed_telegram_user_ids.split(","):
+            try:
+                chat_id = int(part.strip())
+            except ValueError:
+                continue
+            return f"telegram:{chat_id}"
+        return None
 
     @property
     def db_path(self) -> Path:

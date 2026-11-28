@@ -10,9 +10,11 @@ from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
 
 from app.agy_runner import AgyRunner
+from app.channels import AssistantRouter, ChannelRegistry, TelegramChannel, parse_session_key
 from app.config import Settings, get_settings
 from app.enricher import AgyEnricher
 from app.mcp_server import create_mcp_router
+from app.plugins import PluginContext, PluginManager
 from app.scheduler import ProactiveScheduler
 from app.scheduler_mcp import create_scheduler_mcp_router
 from app.scraper import ArticleScraper
@@ -59,14 +61,50 @@ def create_app(
         runner.init_db()
         sched.init_db()
 
+    channel_registry = ChannelRegistry()
+    plugin_manager = PluginManager()
+    plugin_context = PluginContext(
+        settings=cfg,
+        channel_registry=channel_registry,
+        service=svc,
+        agy_runner=runner,
+        scheduler=sched,
+    )
+    router = AssistantRouter(
+        settings=cfg,
+        service=svc,
+        agy_runner=runner,
+        scheduler=sched,
+        channel_registry=channel_registry,
+        plugin_manager=plugin_manager,
+        plugin_context=plugin_context,
+    )
+    plugin_context.router = router
     telegram_bot = TelegramBot(
         settings=cfg,
         service=svc,
         agy_runner=runner,
         scheduler=sched,
+        plugin_manager=plugin_manager,
+        plugin_context=plugin_context,
     )
-    if sched.notify_callback is None:
-        sched.notify_callback = telegram_bot.send_proactive_message
+    telegram_channel = TelegramChannel(telegram_bot)
+    channel_registry.register(telegram_channel)
+
+    if sched.notify_session_callback is None and sched.notify_callback is None:
+
+        async def notify_session(session_key: str, text: str) -> None:
+            channel, _, _ = parse_session_key(session_key)
+            fallback_session_key = (
+                cfg.primary_telegram_session_key if channel.strip().lower() != "telegram" else None
+            )
+            delivered, target_key = await channel_registry.send_proactive(
+                session_key, text, fallback_session_key=fallback_session_key
+            )
+            if not delivered:
+                logger.warning("Could not deliver proactive notification to %s", target_key)
+
+        sched.notify_session_callback = notify_session
     svc.add_on_enriched_callback(telegram_bot.on_enriched)
 
     @asynccontextmanager
@@ -76,12 +114,16 @@ def create_app(
         sched.init_db()
         sched.seed_default_jobs()
         svc.start_worker()
-        sched.start()
-        await telegram_bot.start()
         try:
+            plugin_manager.discover_directory(cfg.plugins_dir)
+            plugin_manager.discover_entry_points()
+            await plugin_manager.startup(plugin_context)
+            await channel_registry.start_all()
+            sched.start()
             yield
         finally:
-            await telegram_bot.stop()
+            await channel_registry.stop_all()
+            await plugin_manager.shutdown()
             await sched.stop()
             await svc.stop_worker()
 
@@ -99,6 +141,10 @@ def create_app(
     application.state.agy_runner = runner
     application.state.scheduler = sched
     application.state.telegram_bot = telegram_bot
+    application.state.channel_registry = channel_registry
+    application.state.plugin_manager = plugin_manager
+    application.state.router = router
+    application.state.telegram_channel = telegram_channel
 
     if STATIC_DIR.is_dir():
         application.mount(

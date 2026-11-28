@@ -169,6 +169,9 @@ async def test_agy_enricher_cli_command_and_subprocess_sanitization(
 import json, os, sys
 from pathlib import Path
 
+sys.stdin.reconfigure(encoding="utf-8")
+sys.stdout.reconfigure(encoding="utf-8")
+
 args = sys.argv[1:]
 prompt_stdin = sys.stdin.read()
 

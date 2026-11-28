@@ -1,6 +1,6 @@
 # AGY Personal Assistant & WeChat Article Knowledge Base
 
-A self-hosted personal AI assistant and private WeChat Official Account article archive that combines isolated Antigravity (`agy`) CLI reasoning, persistent Memory, Proactive Jobs, and permanent offline article preservation behind a unified Telegram interface.
+A self-hosted personal AI assistant and private WeChat Official Account article archive with persistent Memory, Proactive Jobs, and permanent offline article preservation, available through multiple messaging Channels and extensible through Plugins.
 
 ## Language
 
@@ -61,3 +61,21 @@ _Avoid_: Defaults, boilerplate, seed dump
 **Private Overlay**:
 The gitignored local layer of personal persona rules, Memory, and custom skills applied on top of the Workspace Template during private deployment without ever entering version control.
 _Avoid_: Secret config, fork, patch
+
+## Multi-Channel & Extensions
+
+**Channel**:
+A native messaging transport connecting an external chat platform to the Assistant, translating platform events into unified messages and declaring platform capabilities.
+_Avoid_: Platform, client, bot, frontend
+
+**Channel Capabilities**:
+The explicit set of transport features supported by a Channel, such as streaming message edits, outbound plain URLs, or proactive push, driving graceful degradation.
+_Avoid_: Feature flags, platform hacks
+
+**Plugin**:
+An in-process host extension discovered at startup that intercepts messages, registers deterministic commands, or hooks into lifecycle events without modifying Assistant core logic.
+_Avoid_: Middleware, hook script, module
+
+**Session Key**:
+A channel-scoped canonical string identifier, such as `telegram:<id>` or `qq:c2c:<openid>`, binding a Session or Proactive Job to its exact originating destination.
+_Avoid_: Chat ID, user key, thread ID

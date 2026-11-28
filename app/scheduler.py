@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import re
 import sqlite3
@@ -12,10 +13,12 @@ from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
+from typing import Self, cast
 
-from pydantic import BaseModel
+from pydantic import BaseModel, model_validator
 
 from app.agy_runner import AgyRunner, resolve_model_name
+from app.channels.base import extract_legacy_telegram_chat_id, normalize_session_key
 from app.config import Settings
 
 logger = logging.getLogger(__name__)
@@ -102,7 +105,8 @@ class ScheduledJob(BaseModel):
     """A persisted one-shot reminder or recurring Proactive Job."""
 
     id: str
-    chat_id: int
+    chat_id: int = 0
+    target_session_key: str = ""
     name: str
     job_type: str  # "once" | "cron"
     schedule_expr: str
@@ -112,6 +116,15 @@ class ScheduledJob(BaseModel):
     next_run_at: str | None = None
     last_run_at: str | None = None
     created_at: str
+
+    @model_validator(mode="after")
+    def sync_target(self) -> Self:
+        if self.target_session_key:
+            self.target_session_key = normalize_session_key(self.target_session_key)
+        elif self.chat_id != 0:
+            self.target_session_key = normalize_session_key(self.chat_id)
+        self.chat_id = extract_legacy_telegram_chat_id(self.target_session_key) or 0
+        return self
 
 
 def _parse_hhmm(raw: str) -> tuple[int, int]:
@@ -383,12 +396,17 @@ class ProactiveScheduler:
         self,
         settings: Settings,
         runner: AgyRunner,
-        notify_callback: Callable[[int, str], Awaitable[None]] | None = None,
+        notify_callback: Callable[[int, str], Awaitable[bool | None]]
+        | Callable[[str, str], Awaitable[bool | None]]
+        | None = None,
         poll_interval_seconds: float = 15.0,
+        *,
+        notify_session_callback: Callable[[str, str], Awaitable[None]] | None = None,
     ) -> None:
         self.settings = settings
         self.runner = runner
         self.notify_callback = notify_callback
+        self.notify_session_callback = notify_session_callback
         self.poll_interval_seconds = max(0.5, float(poll_interval_seconds))
 
         self._db_lock = threading.RLock()
@@ -411,6 +429,10 @@ class ProactiveScheduler:
             except ValueError:
                 continue
         return None
+
+    @property
+    def default_session_key(self) -> str | None:
+        return self.settings.primary_telegram_session_key
 
     @property
     def running(self) -> bool:
@@ -436,11 +458,13 @@ class ProactiveScheduler:
         """Initialize the `proactive_jobs` table in `assistant.sqlite3`."""
         with self._db_lock:
             with self._connect() as conn:
+                conn.execute("BEGIN IMMEDIATE")
                 conn.execute(
                     """
                     CREATE TABLE IF NOT EXISTS proactive_jobs (
                         id TEXT PRIMARY KEY,
-                        chat_id INTEGER NOT NULL,
+                        chat_id INTEGER NOT NULL DEFAULT 0,
+                        target_session_key TEXT NOT NULL DEFAULT '',
                         name TEXT NOT NULL,
                         job_type TEXT NOT NULL,
                         schedule_expr TEXT NOT NULL,
@@ -453,10 +477,26 @@ class ProactiveScheduler:
                     );
                     """
                 )
+                columns = {row["name"] for row in conn.execute("PRAGMA table_info(proactive_jobs)")}
+                if "target_session_key" not in columns:
+                    conn.execute("ALTER TABLE proactive_jobs ADD COLUMN target_session_key TEXT")
+                conn.execute(
+                    """
+                    UPDATE proactive_jobs
+                    SET target_session_key = 'telegram:' || CAST(chat_id AS TEXT)
+                    WHERE target_session_key IS NULL OR target_session_key = ''
+                    """
+                )
                 conn.execute(
                     """
                     CREATE INDEX IF NOT EXISTS idx_proactive_jobs_due
                     ON proactive_jobs(enabled, next_run_at);
+                    """
+                )
+                conn.execute(
+                    """
+                    CREATE INDEX IF NOT EXISTS idx_proactive_jobs_target
+                    ON proactive_jobs(target_session_key);
                     """
                 )
             self._db_initialized = True
@@ -470,6 +510,7 @@ class ProactiveScheduler:
         return ScheduledJob(
             id=str(row["id"]),
             chat_id=int(row["chat_id"]),
+            target_session_key=row["target_session_key"],
             name=str(row["name"]),
             job_type=str(row["job_type"]),
             schedule_expr=str(row["schedule_expr"]),
@@ -484,8 +525,8 @@ class ProactiveScheduler:
     def seed_default_jobs(self) -> list[ScheduledJob]:
         """Seed default `morning-brief` and `nightly-memory-distill` jobs if absent."""
         self._ensure_db()
-        target_chat = self.default_chat_id
-        if target_chat is None:
+        target_session_key = self.default_session_key
+        if target_session_key is None:
             return []
 
         existing_names = {job.name for job in self.list_jobs()}
@@ -493,7 +534,7 @@ class ProactiveScheduler:
 
         if "morning-brief" not in existing_names:
             job = self._insert_job(
-                chat_id=target_chat,
+                target_session_key=target_session_key,
                 name="morning-brief",
                 job_type="cron",
                 schedule_expr=self.settings.morning_brief_time,
@@ -505,7 +546,7 @@ class ProactiveScheduler:
 
         if "nightly-memory-distill" not in existing_names:
             job = self._insert_job(
-                chat_id=target_chat,
+                target_session_key=target_session_key,
                 name="nightly-memory-distill",
                 job_type="cron",
                 schedule_expr=self.settings.nightly_memory_time,
@@ -520,7 +561,8 @@ class ProactiveScheduler:
     def _insert_job(
         self,
         *,
-        chat_id: int,
+        target_session_key: str | None,
+        chat_id: int | str | None = None,
         name: str,
         job_type: str,
         schedule_expr: str,
@@ -528,6 +570,10 @@ class ProactiveScheduler:
         model: str | None = None,
         enabled: bool = True,
     ) -> ScheduledJob:
+        target = target_session_key if target_session_key is not None else chat_id
+        if target is None:
+            raise ValueError("A target_session_key or chat_id is required")
+        session_key = normalize_session_key(target)
         self._ensure_db()
         cleaned_name = name.strip()
         if not cleaned_name:
@@ -541,14 +587,14 @@ class ProactiveScheduler:
         now_iso = _utc_now_iso()
         job = ScheduledJob(
             id=f"job_{uuid.uuid4().hex[:8]}",
-            chat_id=int(chat_id),
+            target_session_key=session_key,
             name=cleaned_name,
             job_type=job_type,
             schedule_expr=schedule_expr.strip(),
             prompt=cleaned_prompt,
             model=resolved_model,
             enabled=enabled,
-            next_run_at=next_run_at if enabled else next_run_at,
+            next_run_at=next_run_at,
             last_run_at=None,
             created_at=now_iso,
         )
@@ -558,14 +604,15 @@ class ProactiveScheduler:
                 conn.execute(
                     """
                     INSERT INTO proactive_jobs (
-                        id, chat_id, name, job_type, schedule_expr, prompt, model,
+                        id, chat_id, target_session_key, name, job_type, schedule_expr, prompt, model,
                         enabled, next_run_at, last_run_at, created_at
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         job.id,
                         job.chat_id,
+                        job.target_session_key,
                         job.name,
                         job.job_type,
                         job.schedule_expr,
@@ -579,12 +626,15 @@ class ProactiveScheduler:
                 )
         return job
 
-    def list_jobs(self, chat_id: int | None = None) -> list[ScheduledJob]:
-        """List all persisted Proactive Jobs, optionally filtered by `chat_id`."""
+    def list_jobs(
+        self, chat_id: int | str | None = None, *, target_session_key: str | None = None
+    ) -> list[ScheduledJob]:
+        """List persisted Proactive Jobs, optionally filtered by destination."""
+        target = target_session_key if target_session_key is not None else chat_id
         self._ensure_db()
         with self._db_lock:
             with self._connect() as conn:
-                if chat_id is None:
+                if target is None:
                     rows = conn.execute(
                         """
                         SELECT * FROM proactive_jobs
@@ -595,10 +645,10 @@ class ProactiveScheduler:
                     rows = conn.execute(
                         """
                         SELECT * FROM proactive_jobs
-                        WHERE chat_id = ?
+                        WHERE target_session_key = ?
                         ORDER BY created_at ASC, id ASC
                         """,
-                        (int(chat_id),),
+                        (normalize_session_key(target),),
                     ).fetchall()
         return [self._row_to_job(row) for row in rows]
 
@@ -615,15 +665,18 @@ class ProactiveScheduler:
 
     def add_once_job(
         self,
-        chat_id: int,
-        name: str,
-        run_at_iso: str,
-        prompt: str,
+        chat_id: int | str | None = None,
+        name: str = "",
+        run_at_iso: str = "",
+        prompt: str = "",
         model: str | None = None,
+        *,
+        target_session_key: str | None = None,
     ) -> ScheduledJob:
         """Create and persist a one-shot Proactive Job."""
         return self._insert_job(
             chat_id=chat_id,
+            target_session_key=target_session_key,
             name=name,
             job_type="once",
             schedule_expr=run_at_iso,
@@ -634,15 +687,18 @@ class ProactiveScheduler:
 
     def add_cron_job(
         self,
-        chat_id: int,
-        name: str,
-        cron_expr: str,
-        prompt: str,
+        chat_id: int | str | None = None,
+        name: str = "",
+        cron_expr: str = "",
+        prompt: str = "",
         model: str | None = None,
+        *,
+        target_session_key: str | None = None,
     ) -> ScheduledJob:
         """Create and persist a recurring Proactive Job."""
         return self._insert_job(
             chat_id=chat_id,
+            target_session_key=target_session_key,
             name=name,
             job_type="cron",
             schedule_expr=cron_expr,
@@ -714,6 +770,44 @@ class ProactiveScheduler:
                     (_utc_now_iso(now_utc), job_id),
                 )
 
+    async def _notify_job(self, job: ScheduledJob, output: str) -> None:
+        if self.notify_session_callback is not None:
+            await self.notify_session_callback(job.target_session_key, output)
+            return
+
+        callback = self.notify_callback
+        if callback is None:
+            return
+        try:
+            first_param = next(
+                (
+                    param
+                    for param in inspect.signature(callback).parameters.values()
+                    if param.kind in (param.POSITIONAL_ONLY, param.POSITIONAL_OR_KEYWORD)
+                ),
+                None,
+            )
+        except (TypeError, ValueError):
+            first_param = None
+
+        annotation = first_param.annotation if first_param is not None else None
+        session_aware = first_param is not None and (
+            first_param.name in {"session_key", "target_session_key"} or annotation in (str, "str")
+        )
+        legacy_chat_id = extract_legacy_telegram_chat_id(job.target_session_key)
+        if not session_aware and legacy_chat_id is not None:
+            await cast(Callable[[int, str], Awaitable[bool | None]], callback)(
+                legacy_chat_id, output
+            )
+        elif not session_aware and annotation in (int, "int"):
+            logger.warning(
+                "Skipping Telegram callback for job %s targeting %s", job.id, job.target_session_key
+            )
+        else:
+            await cast(Callable[[str, str], Awaitable[bool | None]], callback)(
+                job.target_session_key, output
+            )
+
     async def _execute_job(
         self,
         job: ScheduledJob,
@@ -728,7 +822,7 @@ class ProactiveScheduler:
             self._touch_last_run(job.id, run_ts)
 
         result = await self.runner.run_turn(
-            job.chat_id,
+            job.target_session_key,
             job.prompt,
             model_override=job.model,
             stateless=True,
@@ -749,16 +843,15 @@ class ProactiveScheduler:
             logger.info("Proactive job %s (%s) suppressed (%r)", job.id, job.name, output[:60])
             return output
 
-        if self.notify_callback is not None:
-            try:
-                await self.notify_callback(job.chat_id, output)
-            except Exception as exc:
-                logger.warning(
-                    "Proactive notify_callback failed for job %s (chat %s): %s",
-                    job.id,
-                    job.chat_id,
-                    exc,
-                )
+        try:
+            await self._notify_job(job, output)
+        except Exception as exc:
+            logger.warning(
+                "Proactive notification failed for job %s (session %s): %s",
+                job.id,
+                job.target_session_key,
+                exc,
+            )
 
         return output
 
