@@ -137,6 +137,7 @@ def create_app(
 
         sched.notify_session_callback = notify_session
     svc.add_on_enriched_callback(telegram_bot.on_enriched)
+    svc.add_on_enriched_callback(router.on_enriched)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:

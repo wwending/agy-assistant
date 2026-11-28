@@ -6,6 +6,7 @@ import logging
 import time
 import unicodedata
 from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol
 
 from app.backends.base import DISABLED_CHAT_MESSAGE, get_backend_name, is_backend_enabled
@@ -47,6 +48,17 @@ _COMMAND_HELP = {
     "/weblogin": "获取网页端一次性登录链接与登录码",
 }
 _CORE_COMMANDS = {usage.split()[0] for usage in _COMMAND_HELP}
+_DEFAULT_PASSIVE_REPLY_TTL_SECONDS = 290.0
+_PENDING_ENRICHMENT_MAX_AGE_SECONDS = 3600.0
+_PENDING_ENRICHMENT_MAX_ARTICLES = 512
+
+
+@dataclass
+class _PendingEnrichment:
+    channel_name: str
+    session_key: str
+    reply_to_message_id: str | None
+    captured_at: float
 
 
 class _Session(Protocol):
@@ -180,6 +192,8 @@ class AssistantRouter:
         web_auth: WebAuthProtocol | None = None,
         stream_edit_interval: float = 2.0,
         stream_edit_min_delta: int = 60,
+        passive_reply_ttl_seconds: float = _DEFAULT_PASSIVE_REPLY_TTL_SECONDS,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.settings = settings
         self.channel_registry = channel_registry
@@ -190,6 +204,9 @@ class AssistantRouter:
         self.web_auth = web_auth
         self.stream_edit_interval = stream_edit_interval
         self.stream_edit_min_delta = stream_edit_min_delta
+        self.passive_reply_ttl_seconds = passive_reply_ttl_seconds
+        self._clock = clock
+        self._pending_enrichments: dict[str, list[_PendingEnrichment]] = {}
         self.plugin_context = (
             plugin_context
             if plugin_context is not None
@@ -285,8 +302,16 @@ class AssistantRouter:
             for url in urls:
                 try:
                     capture = await self.service.capture_url(url, source=msg.channel)
-                    action = "已再次收录" if capture.is_recapture else "已收录"
-                    confirmation = f"{action}：{capture.article.title}"
+                    if getattr(capture, "enrichment_queued", False):
+                        article_id = getattr(capture.article, "id", "")
+                        if article_id:
+                            self._register_pending_enrichment(
+                                article_id=article_id,
+                                channel_name=channel.name,
+                                session_key=msg.session_key,
+                                reply_to_message_id=msg.message_id,
+                            )
+                    confirmation = self._format_capture_confirmation(capture, channel)
                 except Exception:
                     logger.exception("URL capture failed on channel %s", msg.channel)
                     confirmation = f"收录失败：{url}"
@@ -399,6 +424,187 @@ class AssistantRouter:
             state = "启用" if job.enabled else "停用"
             lines.append(f"• {job.name} · {state} · {job.schedule_expr} · {target or '未指定目标'}")
         return "\n".join(lines) or "暂无主动任务。"
+
+    def _channel_allows_outbound_urls(self, channel: Channel) -> bool:
+        allow_urls = bool(channel.capabilities.allows_plain_urls)
+        if channel.name == "qq":
+            allow_urls = allow_urls and bool(self.settings.qq_allow_outbound_urls)
+        return allow_urls
+
+    def _article_web_url(self, article_id: str) -> str:
+        return f"{self.settings.normalized_base_url}/articles/{article_id}"
+
+    def _register_pending_enrichment(
+        self,
+        *,
+        article_id: str,
+        channel_name: str,
+        session_key: str,
+        reply_to_message_id: str | None,
+    ) -> None:
+        now = self._clock()
+        stale_ids = []
+        for existing_id, entries in self._pending_enrichments.items():
+            fresh = [
+                entry
+                for entry in entries
+                if now - entry.captured_at < _PENDING_ENRICHMENT_MAX_AGE_SECONDS
+            ]
+            if fresh:
+                self._pending_enrichments[existing_id] = fresh
+            else:
+                stale_ids.append(existing_id)
+        for existing_id in stale_ids:
+            self._pending_enrichments.pop(existing_id, None)
+
+        entries = [
+            entry
+            for entry in self._pending_enrichments.get(article_id, [])
+            if not (entry.channel_name == channel_name and entry.session_key == session_key)
+        ]
+        entries.append(
+            _PendingEnrichment(
+                channel_name=channel_name,
+                session_key=session_key,
+                reply_to_message_id=reply_to_message_id,
+                captured_at=now,
+            )
+        )
+        self._pending_enrichments[article_id] = entries
+        while len(self._pending_enrichments) > _PENDING_ENRICHMENT_MAX_ARTICLES:
+            oldest_id = next(iter(self._pending_enrichments))
+            self._pending_enrichments.pop(oldest_id, None)
+
+    def _format_capture_confirmation(self, capture: CaptureResult, channel: Channel) -> str:
+        article = capture.article
+        title = getattr(article, "title", "")
+        official_account = getattr(article, "official_account", "")
+        image_count = getattr(article, "image_count", None)
+        capture_count = getattr(article, "capture_count", 1)
+        is_recapture = bool(getattr(capture, "is_recapture", False))
+        enrichment_queued = bool(getattr(capture, "enrichment_queued", False))
+        article_id = getattr(article, "id", "")
+
+        if is_recapture:
+            suffix = (
+                f"（第 {capture_count} 次）"
+                if isinstance(capture_count, int) and capture_count > 1
+                else ""
+            )
+            lines = [f"已再次收录：{title}{suffix}"]
+        else:
+            lines = [f"已收录：{title}"]
+
+        meta_parts: list[str] = []
+        if official_account:
+            meta_parts.append(f"公众号：{official_account}")
+        if isinstance(image_count, int):
+            meta_parts.append(f"图片 {image_count} 张")
+        if meta_parts:
+            lines.append(" | ".join(meta_parts))
+
+        if is_recapture:
+            summary = getattr(article, "summary", "")
+            tags = getattr(article, "tags", None) or []
+            annotations = getattr(article, "annotations", None) or []
+            if summary:
+                lines.append(f"\n摘要：{summary}")
+            if tags:
+                lines.append("标签：" + " ".join(f"#{tag}" for tag in tags))
+            if annotations:
+                lines.append("\n近期批注：")
+                for ann in annotations[-3:]:
+                    lines.append(f"• {ann.content}")
+            if enrichment_queued:
+                lines.append("\n正在后台自动整理，完成后将自动推送摘要...")
+            elif not summary and getattr(article, "status", "") != "enriched":
+                lines.append("当前处于纯知识库模式（未启用 AI 自动整理），可使用 /note 追加批注。")
+        elif enrichment_queued:
+            lines.append("正在后台自动整理，完成后将自动推送摘要...")
+        else:
+            lines.append("当前处于纯知识库模式（未启用 AI 自动整理），可使用 /note 追加批注。")
+
+        if article_id and self._channel_allows_outbound_urls(channel):
+            lines.append(f"知识库阅读：{self._article_web_url(article_id)}")
+        return "\n".join(lines)
+
+    def _format_enriched_card(self, article: ArticleDetail, channel: Channel) -> str:
+        badge = f"（第 {article.capture_count} 次收录）" if article.capture_count > 1 else ""
+        if article.status != "enriched":
+            lines = [f"📚 整理未完成：{article.title}{badge}"]
+            if article.official_account:
+                lines.append(f"公众号：{article.official_account}")
+            err = article.enrichment_error or "等待整理"
+            lines.append(f"\n⚠️ 原文与图片已永久存档，但本次自动整理未完成（{err}）。")
+        else:
+            lines = [f"📚 整理完成：{article.title}{badge}"]
+            if article.official_account:
+                lines.append(f"公众号：{article.official_account}")
+            if article.summary:
+                lines.append(f"\n摘要：{article.summary}")
+            if article.key_takeaways:
+                lines.append("\n核心要点：")
+                lines.extend(f"• {item}" for item in article.key_takeaways)
+            if article.tags:
+                lines.append("\n标签：" + " ".join(f"#{tag}" for tag in article.tags))
+            if article.reuse_contexts:
+                lines.append("\n复用场景：")
+                lines.extend(f"• {ctx}" for ctx in article.reuse_contexts)
+            lines.append("\n可使用 /note <内容> 为这篇文章追加笔记。")
+
+        if article.id and self._channel_allows_outbound_urls(channel):
+            lines.append(f"知识库阅读：{self._article_web_url(article.id)}")
+        return "\n".join(lines)
+
+    async def on_enriched(self, article: ArticleDetail) -> None:
+        """Deliver completed Enrichment results back to the originating non-Telegram session."""
+        targets = self._pending_enrichments.pop(article.id, None)
+        if not targets:
+            return
+        for target in targets:
+            channel = self.channel_registry.get(target.channel_name)
+            if channel is None:
+                continue
+            formatted = self._format_text(channel, self._format_enriched_card(article, channel))
+            within_passive_window = (
+                bool(target.reply_to_message_id)
+                and (self._clock() - target.captured_at) < self.passive_reply_ttl_seconds
+            )
+            if within_passive_window:
+                chunks = split_message_chunks(formatted, channel.capabilities.max_message_len)
+                sent_index = 0
+                try:
+                    for index, chunk in enumerate(chunks):
+                        reply_id = (
+                            target.reply_to_message_id
+                            if (channel.name == "qq" or index == 0)
+                            else None
+                        )
+                        await channel.send_message(
+                            OutboundMessage(target.session_key, chunk, reply_to_message_id=reply_id)
+                        )
+                        sent_index = index + 1
+                    continue
+                except Exception:
+                    logger.warning(
+                        "Passive enrichment delivery failed on channel %s for article %s; "
+                        "falling back to proactive push",
+                        channel.name,
+                        article.id,
+                        exc_info=True,
+                    )
+                    if sent_index >= len(chunks):
+                        continue
+                    if sent_index > 0:
+                        formatted = "".join(chunks[sent_index:])
+
+            delivered, _ = await self.channel_registry.send_proactive(target.session_key, formatted)
+            if not delivered:
+                logger.warning(
+                    "Could not deliver enrichment notification for article %s to %s",
+                    article.id,
+                    target.session_key,
+                )
 
     def _format_weblogin(self, channel: Channel, msg: InboundMessage) -> str:
         if self.web_auth is None:

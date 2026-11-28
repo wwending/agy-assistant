@@ -608,3 +608,40 @@ async def test_stream_without_editable_preview_id_sends_final_reply():
     assert [msg.text for msg in channel.sent] == ["first", runner.response]
     assert replies == channel.sent[1:]
     assert channel.edits == []
+
+
+async def test_router_on_enriched_ignores_untracked_and_reports_failure(service):
+    channel = RecordingChannel(
+        capabilities=ChannelCapabilities(allows_plain_urls=False, supports_markdown=False)
+    )
+    router, _ = build_router(channel, service=service)
+    untracked = ArticleDetail(
+        id="other-article",
+        title="Telegram article",
+        canonical_url="https://example.com/tg",
+        original_url="https://example.com/tg",
+        official_account="TG",
+        first_captured_at="2026-01-01",
+        last_captured_at="2026-01-01",
+    )
+    await router.on_enriched(untracked)
+    assert channel.sent == []
+    channel.proactive.assert_not_awaited()
+
+    await router.handle_message(inbound("https://a.com/"))
+    assert len(channel.sent) == 1
+    assert "正在后台自动整理" in channel.sent[0].text
+
+    failed = untracked.model_copy(
+        update={
+            "id": "article",
+            "title": "Test article",
+            "status": "unenriched",
+            "enrichment_error": "agy timeout",
+        }
+    )
+    await router.on_enriched(failed)
+    assert len(channel.sent) == 2
+    assert channel.sent[1].reply_to_message_id == "42"
+    assert "整理未完成" in channel.sent[1].text
+    assert "agy timeout" in channel.sent[1].text
