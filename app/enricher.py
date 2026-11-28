@@ -8,8 +8,9 @@ import json
 import os
 import re
 import tempfile
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 from app.agy_runner import build_sanitized_env, wrap_command_for_agy_user
 from app.config import Settings
@@ -171,9 +172,7 @@ class AgyEnricher:
 
     async def _run_agy_cli(self, prompt: str, schema: dict[str, Any]) -> str:
         timeout = int(
-            self.settings.agy_turn_timeout_seconds
-            or self.settings.codex_timeout_seconds
-            or 180
+            self.settings.agy_turn_timeout_seconds or self.settings.codex_timeout_seconds or 180
         )
 
         with tempfile.TemporaryDirectory(prefix="wechat-kb-agy-") as tmp_dir:
@@ -216,24 +215,20 @@ class AgyEnricher:
                     proc.communicate(input=prompt.encode("utf-8")),
                     timeout=timeout + 15,
                 )
-            except asyncio.TimeoutError as exc:
+            except TimeoutError as exc:
                 try:
                     proc.kill()
                     await proc.communicate()
                 except Exception:
                     pass
-                raise EnrichmentError(
-                    f"AGY CLI timed out after {timeout}s"
-                ) from exc
+                raise EnrichmentError(f"AGY CLI timed out after {timeout}s") from exc
 
             stdout_text = stdout_bytes.decode("utf-8", errors="replace").strip()
             stderr_text = stderr_bytes.decode("utf-8", errors="replace").strip()
 
             if proc.returncode != 0:
                 detail = stderr_text or stdout_text or f"exit code {proc.returncode}"
-                raise EnrichmentError(
-                    f"AGY CLI failed (exit {proc.returncode}): {detail[:500]}"
-                )
+                raise EnrichmentError(f"AGY CLI failed (exit {proc.returncode}): {detail[:500]}")
 
             if stdout_text:
                 return stdout_text

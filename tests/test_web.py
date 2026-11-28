@@ -23,7 +23,9 @@ class MockWebScraper(ArticleScraper):
             official_account="前端与工程",
             publish_time="2026-04-12T10:00:00+08:00",
             source_type="wechat",
-            markdown_content="# 正文标题\n\n这里有一张本地化图片：\n\n![配图](/media/" + article_id + "/img_001.png)",
+            markdown_content="# 正文标题\n\n这里有一张本地化图片：\n\n![配图](/media/"
+            + article_id
+            + "/img_001.png)",
             image_count=1,
             canonical_url=canonicalize_url(url),
             original_url=url,
@@ -85,7 +87,9 @@ def test_strictly_private_routes_require_auth_and_health_is_minimal(tmp_path: Pa
     # All Web pages and media MUST redirect to /login when unauthenticated
     for path in ("/", "/accounts", f"/articles/{art.id}", f"/media/{art.id}/img_001.png"):
         resp = client.get(path, follow_redirects=False)
-        assert resp.status_code in (302, 303, 307, 401), f"Expected redirect/401 for {path}, got {resp.status_code}"
+        assert resp.status_code in (302, 303, 307, 401), (
+            f"Expected redirect/401 for {path}, got {resp.status_code}"
+        )
         if resp.status_code in (302, 303, 307):
             assert resp.headers["location"].startswith("/login")
         assert "绝密私人文章标题" not in resp.text
@@ -253,5 +257,3 @@ def test_web_article_page_shows_enrichment_error_when_unenriched(tmp_path: Path)
     detail = client.get(f"/articles/{art.id}")
     assert detail.status_code == 200
     assert "codex cli timed out" in detail.text
-
-

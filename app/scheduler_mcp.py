@@ -206,9 +206,7 @@ class SchedulerMCPHandler:
 
         if method == "tools/list":
             return (
-                None
-                if is_notification
-                else _jsonrpc_result(req_id, {"tools": SCHEDULER_MCP_TOOLS})
+                None if is_notification else _jsonrpc_result(req_id, {"tools": SCHEDULER_MCP_TOOLS})
             )
 
         if method == "tools/call":
@@ -240,8 +238,8 @@ class SchedulerMCPHandler:
         if raw_chat_id is not None:
             try:
                 return int(raw_chat_id)
-            except (TypeError, ValueError):
-                raise ValueError("'chat_id' must be an integer")
+            except (TypeError, ValueError) as exc:
+                raise ValueError("'chat_id' must be an integer") from exc
         return self.scheduler.default_chat_id
 
     def _call_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:

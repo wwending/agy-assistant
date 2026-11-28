@@ -188,7 +188,9 @@ def test_mcp_protocol_and_all_six_tools(tmp_path: Path) -> None:
     total_chars = None
     pages = 0
     while True:
-        page = call_tool(10 + pages, "get_article", {"article_id": art1.id, "offset": offset, "max_chars": 120})
+        page = call_tool(
+            10 + pages, "get_article", {"article_id": art1.id, "offset": offset, "max_chars": 120}
+        )
         chunks.append(page["markdown_content"])
         total_chars = page["total_chars"]
         pages += 1

@@ -1,0 +1,61 @@
+name: RFC / ADR Proposal (架构与设计提案)
+description: Propose major architectural changes, new ADRs, or domain model updates / 提议重大架构变更、新增 ADR 或领域模型调整
+title: "rfc: "
+labels: ["rfc"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use this template for significant design decisions that affect system boundaries, persistence schemas, security invariants, or domain terminology (`GLOSSARY.md` / `docs/adr/`).
+
+        Remember our 4-layer architecture boundary: **Channel / Plugin / MCP / Skill**.
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Motivation & Context / 动机与背景
+      description: What architectural force, limitation, or roadmap requirement motivates this proposal?
+    validations:
+      required: true
+
+  - type: textarea
+    id: design
+    attributes:
+      label: Proposed Architecture & 4-Layer Boundary Impact / 建议架构与四层边界影响
+      description: Explain the proposed design and how responsibilities map across Channel, Plugin, MCP, and Skill layers.
+    validations:
+      required: true
+
+  - type: textarea
+    id: domain_compat
+    attributes:
+      label: Domain Model & Backward Compatibility / 领域术语与向后兼容性
+      description: List any new/changed terms for `GLOSSARY.md`, SQLite schema migrations, or `.env` configuration impacts.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered / 备选方案与权衡
+      description: What other approaches were evaluated, and why is the proposed option preferred?
+    validations:
+      required: true
+
+  - type: textarea
+    id: security
+    attributes:
+      label: Security & Isolation Implications / 安全与隔离评估
+      description: Address secret isolation, sandbox boundaries, default access controls, and public/private separation.
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: docs_first
+    attributes:
+      label: Docs-First Commitment / 文档先行确认
+      options:
+        - label: I will author or update an ADR in `docs/adr/` alongside or before implementation.
+          required: true
+        - label: I have reviewed `GLOSSARY.md` and will keep canonical terminology consistent.
+          required: true

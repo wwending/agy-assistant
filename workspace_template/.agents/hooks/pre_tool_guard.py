@@ -12,14 +12,26 @@ from typing import Any
 SENSITIVE_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"/etc/shadow\b", re.IGNORECASE), "Blocked access to /etc/shadow"),
     (re.compile(r"/etc/sudoers", re.IGNORECASE), "Blocked access to /etc/sudoers"),
-    (re.compile(r"(?:^|[\s\"'=:,;/])(/root(?:/|$|[\s\"';&|]))", re.IGNORECASE), "Blocked access to /root"),
-    (re.compile(r"/opt/wechat-article-kb/\.env", re.IGNORECASE), "Blocked access to service .env file"),
-    (re.compile(r"(?<![A-Za-z0-9_])\.env(?:\.[A-Za-z0-9_-]+)?(?![A-Za-z0-9_/-])"), "Blocked access to .env secret file"),
+    (
+        re.compile(r"(?:^|[\s\"'=:,;/])(/root(?:/|$|[\s\"';&|]))", re.IGNORECASE),
+        "Blocked access to /root",
+    ),
+    (
+        re.compile(r"/opt/wechat-article-kb/\.env", re.IGNORECASE),
+        "Blocked access to service .env file",
+    ),
+    (
+        re.compile(r"(?<![A-Za-z0-9_])\.env(?:\.[A-Za-z0-9_-]+)?(?![A-Za-z0-9_/-])"),
+        "Blocked access to .env secret file",
+    ),
     (re.compile(r"\bTELEGRAM_BOT_TOKEN\b"), "Blocked reference to TELEGRAM_BOT_TOKEN"),
     (re.compile(r"\bWEB_PASSWORD\b"), "Blocked reference to WEB_PASSWORD"),
     (re.compile(r"\bSESSION_SECRET\b"), "Blocked reference to SESSION_SECRET"),
     (re.compile(r"\bMCP_BEARER_TOKEN\b"), "Blocked reference to MCP_BEARER_TOKEN"),
-    (re.compile(r"/proc/(?:\d+|self)/environ", re.IGNORECASE), "Blocked access to process environment"),
+    (
+        re.compile(r"/proc/(?:\d+|self)/environ", re.IGNORECASE),
+        "Blocked access to process environment",
+    ),
 ]
 
 # Shared boundary helpers for shell & path matching.
@@ -28,10 +40,22 @@ _CMD_PREFIX = r"(?:^|[;&|`(\s])(?:/[\w./-]*/)?"
 
 # Paths protected from self-modification by any write/edit/delete/shell tool.
 SELF_MOD_PATTERNS: list[tuple[re.Pattern[str], str]] = [
-    (re.compile(_PATH_BOUNDARY + r"\.agents[\\/]hooks(?:\.json|[\\/]|$)", re.IGNORECASE), "Blocked self-modification of .agents/hooks"),
-    (re.compile(_PATH_BOUNDARY + r"\.agents[\\/]mcp_config", re.IGNORECASE), "Blocked modification of .agents/mcp_config"),
-    (re.compile(_PATH_BOUNDARY + r"settings\.json(?:\b|$)", re.IGNORECASE), "Blocked modification of settings.json"),
-    (re.compile(_PATH_BOUNDARY + r"\.gemini[\\/](?:antigravity-cli|config)", re.IGNORECASE), "Blocked modification of ~/.gemini configuration"),
+    (
+        re.compile(_PATH_BOUNDARY + r"\.agents[\\/]hooks(?:\.json|[\\/]|$)", re.IGNORECASE),
+        "Blocked self-modification of .agents/hooks",
+    ),
+    (
+        re.compile(_PATH_BOUNDARY + r"\.agents[\\/]mcp_config", re.IGNORECASE),
+        "Blocked modification of .agents/mcp_config",
+    ),
+    (
+        re.compile(_PATH_BOUNDARY + r"settings\.json(?:\b|$)", re.IGNORECASE),
+        "Blocked modification of settings.json",
+    ),
+    (
+        re.compile(_PATH_BOUNDARY + r"\.gemini[\\/](?:antigravity-cli|config)", re.IGNORECASE),
+        "Blocked modification of ~/.gemini configuration",
+    ),
 ]
 
 # Dangerous shell commands blocked in command/shell execution tools.
@@ -41,9 +65,18 @@ DANGEROUS_SHELL_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(_CMD_PREFIX + r"(?:doas|pkexec)\b"), "Blocked privilege escalation command"),
     (re.compile(_CMD_PREFIX + r"curl\b"), "Blocked network exfiltration command: curl"),
     (re.compile(_CMD_PREFIX + r"wget\b"), "Blocked network exfiltration command: wget"),
-    (re.compile(_CMD_PREFIX + r"(?:nc|ncat|netcat|socat)\b"), "Blocked network socket command: nc/netcat/socat"),
-    (re.compile(_CMD_PREFIX + r"(?:ssh|scp|sftp|telnet|ftp)\b"), "Blocked remote access/exfil command: ssh/scp/sftp"),
-    (re.compile(_CMD_PREFIX + r"rm\s+-(?:[^\s]*r[^\s]*f|[^\s]*f[^\s]*r)\b"), "Blocked destructive command: rm -rf"),
+    (
+        re.compile(_CMD_PREFIX + r"(?:nc|ncat|netcat|socat)\b"),
+        "Blocked network socket command: nc/netcat/socat",
+    ),
+    (
+        re.compile(_CMD_PREFIX + r"(?:ssh|scp|sftp|telnet|ftp)\b"),
+        "Blocked remote access/exfil command: ssh/scp/sftp",
+    ),
+    (
+        re.compile(_CMD_PREFIX + r"rm\s+-(?:[^\s]*r[^\s]*f|[^\s]*f[^\s]*r)\b"),
+        "Blocked destructive command: rm -rf",
+    ),
     (re.compile(_CMD_PREFIX + r"(?:mkfs|dd\s+if=)\b"), "Blocked destructive disk command"),
     (re.compile(_CMD_PREFIX + r"printenv\b"), "Blocked environment dump command: printenv"),
 ]

@@ -28,12 +28,8 @@ SESSION_COOKIE_NAME = "kb_session"
 SESSION_MAX_AGE_SECONDS = 60 * 60 * 24 * 30  # 30 days
 TEMPLATES_DIR = Path(__file__).resolve().parent / "templates"
 
-_SCRIPT_TAG_RE = re.compile(
-    r"<\s*script\b[^>]*>.*?<\s*/\s*script\s*>", re.IGNORECASE | re.DOTALL
-)
-_INLINE_EVENT_RE = re.compile(
-    r"""\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)""", re.IGNORECASE
-)
+_SCRIPT_TAG_RE = re.compile(r"<\s*script\b[^>]*>.*?<\s*/\s*script\s*>", re.IGNORECASE | re.DOTALL)
+_INLINE_EVENT_RE = re.compile(r"""\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)""", re.IGNORECASE)
 _SAFE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 
@@ -197,9 +193,7 @@ def create_web_router(settings: Settings, service: ArticleService) -> APIRouter:
         return resp
 
     @router.post("/api/capture")
-    async def api_capture(
-        request: Request, body: CaptureAPIRequest
-    ) -> JSONResponse:
+    async def api_capture(request: Request, body: CaptureAPIRequest) -> JSONResponse:
         is_bearer = verify_mcp_bearer_token(request, settings)
         is_session = _is_authenticated_session(request, settings)
         if not (is_bearer or is_session):
@@ -252,9 +246,7 @@ def create_web_router(settings: Settings, service: ArticleService) -> APIRouter:
         )
 
     @router.post("/api/import")
-    async def api_batch_import(
-        request: Request, body: BatchImportRequest
-    ) -> JSONResponse:
+    async def api_batch_import(request: Request, body: BatchImportRequest) -> JSONResponse:
         is_bearer = verify_mcp_bearer_token(request, settings)
         is_session = _is_authenticated_session(request, settings)
         if not (is_bearer or is_session):
@@ -421,9 +413,7 @@ def create_web_router(settings: Settings, service: ArticleService) -> APIRouter:
                 else ""
             ),
         }
-        return templates.TemplateResponse(
-            request=request, name="index.html", context=context
-        )
+        return templates.TemplateResponse(request=request, name="index.html", context=context)
 
     @router.get("/accounts", response_class=HTMLResponse)
     async def accounts_page(request: Request) -> Response:
@@ -538,14 +528,12 @@ def create_web_router(settings: Settings, service: ArticleService) -> APIRouter:
         ):
             raise HTTPException(status_code=400, detail="Invalid media path")
 
-        images_dir = (
-            Path(settings.data_dir) / "articles" / article_id / "images"
-        ).resolve()
+        images_dir = (Path(settings.data_dir) / "articles" / article_id / "images").resolve()
         file_path = (images_dir / filename).resolve()
         try:
             file_path.relative_to(images_dir)
-        except ValueError:
-            raise HTTPException(status_code=400, detail="Invalid media path")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="Invalid media path") from exc
 
         if not file_path.is_file():
             raise HTTPException(status_code=404, detail="Media file not found")

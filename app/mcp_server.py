@@ -174,9 +174,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "add_annotation",
-        "description": (
-            "Attach a personal or agent Annotation to a specific Article."
-        ),
+        "description": ("Attach a personal or agent Annotation to a specific Article."),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -201,9 +199,7 @@ def _article_web_url(settings: Settings, article_id: str) -> str:
     return f"{base}/articles/{article_id}"
 
 
-def _serialize_compact_article(
-    article: ArticleSummary, settings: Settings
-) -> dict[str, Any]:
+def _serialize_compact_article(article: ArticleSummary, settings: Settings) -> dict[str, Any]:
     return {
         "id": article.id,
         "title": article.title,
@@ -274,9 +270,7 @@ def _jsonrpc_result(req_id: Any, result: Any) -> dict[str, Any]:
     return {"jsonrpc": "2.0", "id": req_id, "result": result}
 
 
-def _jsonrpc_error(
-    req_id: Any, code: int, message: str, data: Any | None = None
-) -> dict[str, Any]:
+def _jsonrpc_error(req_id: Any, code: int, message: str, data: Any | None = None) -> dict[str, Any]:
     err: dict[str, Any] = {"code": code, "message": message}
     if data is not None:
         err["data"] = data
@@ -385,11 +379,7 @@ class MCPHandler:
             return None if is_notification else _jsonrpc_result(req_id, {})
 
         if method == "tools/list":
-            return (
-                None
-                if is_notification
-                else _jsonrpc_result(req_id, {"tools": MCP_TOOLS})
-            )
+            return None if is_notification else _jsonrpc_result(req_id, {"tools": MCP_TOOLS})
 
         if method == "tools/call":
             tool_name = params.get("name")
@@ -632,8 +622,8 @@ def run_stdio_server(settings: Settings | None = None) -> None:
         try:
             payload = json.loads(line)
         except json.JSONDecodeError:
-            resp = _jsonrpc_error(None, -32700, "Parse error: invalid JSON")
-            sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
+            error_response = _jsonrpc_error(None, -32700, "Parse error: invalid JSON")
+            sys.stdout.write(json.dumps(error_response, ensure_ascii=False) + "\n")
             sys.stdout.flush()
             continue
 
@@ -644,9 +634,7 @@ def run_stdio_server(settings: Settings | None = None) -> None:
 
 
 def main(argv: list[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(
-        description="WeChat Article Knowledge Base MCP server"
-    )
+    parser = argparse.ArgumentParser(description="WeChat Article Knowledge Base MCP server")
     parser.add_argument(
         "--stdio",
         action="store_true",

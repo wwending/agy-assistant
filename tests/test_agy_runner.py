@@ -348,7 +348,9 @@ async def test_agy_runner_auto_compaction_triggers_at_threshold(tmp_path: Path) 
     )
     recorded_calls: list[dict[str, Any]] = []
 
-    async def mock_runner(*, cmd: list[str], prompt: str, model: str, conversation_id: str | None, **_: Any):
+    async def mock_runner(
+        *, cmd: list[str], prompt: str, model: str, conversation_id: str | None, **_: Any
+    ):
         recorded_calls.append(
             {
                 "cmd": list(cmd),

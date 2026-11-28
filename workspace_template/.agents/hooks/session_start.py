@@ -72,7 +72,9 @@ def main() -> None:
     if today_tail:
         lines.append(f"\n### 今日日志摘录（memory/{today_str}.md）\n{today_tail}")
     else:
-        lines.append("\n（今日尚无每日日志记录，如有值得沉淀的进展、想法或情绪可随时追加到今日日志。）")
+        lines.append(
+            "\n（今日尚无每日日志记录，如有值得沉淀的进展、想法或情绪可随时追加到今日日志。）"
+        )
 
     if yesterday_tail:
         lines.append(f"\n### 昨日日志摘录（memory/{yesterday_str}.md）\n{yesterday_tail}")

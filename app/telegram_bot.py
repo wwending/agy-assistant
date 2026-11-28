@@ -9,7 +9,7 @@ import re
 import subprocess
 import sys
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -75,9 +75,7 @@ _ITALIC_STAR_RE = re.compile(r"(?<!\*)\*(?=\S)([^*\n]+?)(?<=\S)\*(?!\*)")
 _ITALIC_UNDER_RE = re.compile(r"(?<!\w)_(?=\S)([^_\n]+?)(?<=\S)_(?!\w)")
 
 
-def extract_urls(
-    text: str, entities: list[dict[str, Any]] | None = None
-) -> list[str]:
+def extract_urls(text: str, entities: list[dict[str, Any]] | None = None) -> list[str]:
     """Extract unique HTTP(S) URLs from message text and Telegram text_link entities."""
     urls: list[str] = []
     seen: set[str] = set()
@@ -364,7 +362,9 @@ def _render_markdown_chunks_for_telegram(
             rendered = markdown_to_telegram_html(md_chunk)
             if len(rendered) <= TELEGRAM_HARD_MAX_LEN or limit <= 500:
                 if len(rendered) > TELEGRAM_HARD_MAX_LEN:
-                    plain = md_chunk[: TELEGRAM_HARD_MAX_LEN - 20].rstrip() + "\n...(内容过长已截断)"
+                    plain = (
+                        md_chunk[: TELEGRAM_HARD_MAX_LEN - 20].rstrip() + "\n...(内容过长已截断)"
+                    )
                     result.append((html.escape(plain, quote=False), plain))
                 else:
                     result.append((rendered, md_chunk))
@@ -417,7 +417,7 @@ def _format_shanghai_time(iso_str: str | None) -> str:
         normalized = iso_str[:-1] + "+00:00" if iso_str.endswith(("Z", "z")) else iso_str
         dt = datetime.fromisoformat(normalized)
         if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
+            dt = dt.replace(tzinfo=UTC)
         return dt.astimezone(SHANGHAI_TZ).strftime("%m-%d %H:%M")
     except ValueError:
         return iso_str
@@ -510,9 +510,7 @@ class TelegramBot:
             logger.warning("Telegram API %s failed: %s", method, exc)
             return None, str(exc)
 
-    async def _api_call(
-        self, method: str, payload: dict[str, Any]
-    ) -> Any | None:
+    async def _api_call(self, method: str, payload: dict[str, Any]) -> Any | None:
         result, _ = await self._api_call_detail(method, payload)
         return result
 
@@ -532,7 +530,9 @@ class TelegramBot:
     ) -> int | None:
         payload: dict[str, Any] = {
             "chat_id": chat_id,
-            "text": _truncate_text(text, TELEGRAM_HARD_MAX_LEN if parse_mode is None else TELEGRAM_MAX_MESSAGE_LEN),
+            "text": _truncate_text(
+                text, TELEGRAM_HARD_MAX_LEN if parse_mode is None else TELEGRAM_MAX_MESSAGE_LEN
+            ),
             "disable_web_page_preview": disable_web_page_preview,
         }
         if parse_mode:
@@ -548,9 +548,7 @@ class TelegramBot:
             plain_payload = dict(payload)
             plain_payload.pop("parse_mode", None)
             plain_text = (
-                fallback_plain_text
-                if fallback_plain_text is not None
-                else _strip_html_tags(text)
+                fallback_plain_text if fallback_plain_text is not None else _strip_html_tags(text)
             )
             plain_payload["text"] = _truncate_text(plain_text, TELEGRAM_MAX_MESSAGE_LEN)
             result, _ = await self._api_call_detail("sendMessage", plain_payload)
@@ -574,7 +572,9 @@ class TelegramBot:
         payload: dict[str, Any] = {
             "chat_id": chat_id,
             "message_id": message_id,
-            "text": _truncate_text(text, TELEGRAM_HARD_MAX_LEN if parse_mode is None else TELEGRAM_MAX_MESSAGE_LEN),
+            "text": _truncate_text(
+                text, TELEGRAM_HARD_MAX_LEN if parse_mode is None else TELEGRAM_MAX_MESSAGE_LEN
+            ),
             "disable_web_page_preview": disable_web_page_preview,
         }
         if parse_mode:
@@ -590,9 +590,7 @@ class TelegramBot:
             plain_payload = dict(payload)
             plain_payload.pop("parse_mode", None)
             plain_text = (
-                fallback_plain_text
-                if fallback_plain_text is not None
-                else _strip_html_tags(text)
+                fallback_plain_text if fallback_plain_text is not None else _strip_html_tags(text)
             )
             plain_payload["text"] = _truncate_text(plain_text, TELEGRAM_MAX_MESSAGE_LEN)
             result, err2 = await self._api_call_detail("editMessageText", plain_payload)
@@ -604,9 +602,7 @@ class TelegramBot:
             return int(msg_id) if msg_id is not None else message_id
         return None
 
-    async def answer_callback_query(
-        self, callback_query_id: str, text: str = ""
-    ) -> None:
+    async def answer_callback_query(self, callback_query_id: str, text: str = "") -> None:
         payload: dict[str, Any] = {"callback_query_id": callback_query_id}
         if text:
             payload["text"] = text
@@ -628,9 +624,7 @@ class TelegramBot:
 
     async def start(self) -> None:
         if not self.is_configured:
-            logger.warning(
-                "TELEGRAM_BOT_TOKEN is empty; Telegram Bot polling is disabled."
-            )
+            logger.warning("TELEGRAM_BOT_TOKEN is empty; Telegram Bot polling is disabled.")
             return
         if not self.settings.allowed_tg_ids:
             logger.warning(
@@ -809,7 +803,11 @@ class TelegramBot:
         elif isinstance(document, dict) and document.get("file_id"):
             file_id = str(document["file_id"])
             raw_name = document.get("file_name")
-            preferred_name = str(raw_name) if isinstance(raw_name, str) and raw_name.strip() else f"doc_{user_msg_id}"
+            preferred_name = (
+                str(raw_name)
+                if isinstance(raw_name, str) and raw_name.strip()
+                else f"doc_{user_msg_id}"
+            )
 
         if not file_id:
             return None
@@ -1052,9 +1050,7 @@ class TelegramBot:
                     fallback_plain_text=chunk_plain,
                 )
 
-    async def _handle_url_capture(
-        self, chat_id: int, user_msg_id: int, url: str
-    ) -> None:
+    async def _handle_url_capture(self, chat_id: int, user_msg_id: int, url: str) -> None:
         try:
             result = await self.service.capture_url(url, source="telegram")
         except Exception as exc:
@@ -1096,9 +1092,7 @@ class TelegramBot:
             f"公众号：{html.escape(article.official_account)} | 图片 {article.image_count} 张\n"
             f"正在调用 AGY 自动整理..."
         )
-        keyboard = {
-            "inline_keyboard": [[{"text": "打开原文", "url": web_url}]]
-        }
+        keyboard = {"inline_keyboard": [[{"text": "打开原文", "url": web_url}]]}
         bot_msg_id = await self.send_message(
             chat_id,
             confirm_text,
@@ -1113,6 +1107,7 @@ class TelegramBot:
     async def on_enriched(self, article: ArticleDetail) -> None:
         """Callback invoked by ArticleService when AGY Enrichment completes."""
         target = self._pending_enrichment.pop(article.id, None)
+        chat_id: int | None
         if target is not None:
             chat_id, edit_msg_id = target
         else:
@@ -1150,9 +1145,7 @@ class TelegramBot:
         if msg_id is not None:
             self.storage.link_telegram_message(msg_id, article.id)
 
-    def _format_jobs_view(
-        self, jobs: list[ScheduledJob]
-    ) -> tuple[str, dict[str, Any] | None]:
+    def _format_jobs_view(self, jobs: list[ScheduledJob]) -> tuple[str, dict[str, Any] | None]:
         if not jobs:
             return (
                 "⏰ <b>主动定时任务（Proactive Jobs）</b>\n\n"
@@ -1313,7 +1306,9 @@ class TelegramBot:
                 detail = f"\n{html.escape(res.response[:400])}" if res.response else ""
                 reply_text = f"✅ 对话上下文已完成压缩整理。{detail}"
             else:
-                reply_text = f"⚠️ 上下文压缩未完成：<code>{html.escape(res.error or res.status)}</code>"
+                reply_text = (
+                    f"⚠️ 上下文压缩未完成：<code>{html.escape(res.error or res.status)}</code>"
+                )
             if notice_id is not None:
                 await self.edit_message_text(chat_id, notice_id, reply_text)
             else:
@@ -1423,12 +1418,12 @@ class TelegramBot:
                 )
                 return
             jobs = self.scheduler.list_jobs()
-            jobs_text, keyboard = self._format_jobs_view(jobs)
+            jobs_text, jobs_keyboard = self._format_jobs_view(jobs)
             await self.send_message(
                 chat_id,
                 jobs_text,
                 reply_to_message_id=user_msg_id,
-                reply_markup=keyboard,
+                reply_markup=jobs_keyboard,
             )
             return
 
@@ -1457,9 +1452,7 @@ class TelegramBot:
                     f'{idx}. <a href="{html.escape(url)}">{html.escape(art.title)}</a>{badge}\n'
                     f"   {html.escape(art.official_account)} · {html.escape(art.status)}"
                 )
-            await self.send_message(
-                chat_id, "\n".join(lines), reply_to_message_id=user_msg_id
-            )
+            await self.send_message(chat_id, "\n".join(lines), reply_to_message_id=user_msg_id)
             return
 
         if cmd == "/accounts":
@@ -1476,9 +1469,7 @@ class TelegramBot:
                 lines.append(
                     f"• <b>{html.escape(acc.name)}</b> — {acc.article_count} 篇（共收录 {acc.total_captures} 次）"
                 )
-            await self.send_message(
-                chat_id, "\n".join(lines), reply_to_message_id=user_msg_id
-            )
+            await self.send_message(chat_id, "\n".join(lines), reply_to_message_id=user_msg_id)
             return
 
         if cmd == "/search":
@@ -1501,24 +1492,18 @@ class TelegramBot:
             for idx, art in enumerate(articles, start=1):
                 badge = f" 🔁×{art.capture_count}" if art.capture_count > 1 else ""
                 url = self._article_web_url(art.id)
-                summary_snippet = (
-                    f"\n   {html.escape(art.summary[:80])}" if art.summary else ""
-                )
+                summary_snippet = f"\n   {html.escape(art.summary[:80])}" if art.summary else ""
                 lines.append(
                     f'{idx}. <a href="{html.escape(url)}">{html.escape(art.title)}</a>{badge} '
                     f"({html.escape(art.official_account)}){summary_snippet}"
                 )
-            await self.send_message(
-                chat_id, "\n".join(lines), reply_to_message_id=user_msg_id
-            )
+            await self.send_message(chat_id, "\n".join(lines), reply_to_message_id=user_msg_id)
             return
 
         if cmd == "/reenrich":
             article_id: str | None = None
             reply_msg = message.get("reply_to_message")
-            if isinstance(reply_msg, dict) and isinstance(
-                reply_msg.get("message_id"), int
-            ):
+            if isinstance(reply_msg, dict) and isinstance(reply_msg.get("message_id"), int):
                 article_id = self.storage.get_article_id_by_telegram_message(
                     reply_msg["message_id"]
                 )
@@ -1624,14 +1609,15 @@ class TelegramBot:
                 lines.append(f"• 状态说明：{html.escape(str(st['enrich_paused_reason']))}")
             if st.get("last_article"):
                 lines.append(f"• 最近处理：{html.escape(str(st['last_article']))}")
-            if not running and (remaining_unenriched > 0 or (total_rec > 0 and int(st.get("archive_processed") or 0) < total_rec)):
+            if not running and (
+                remaining_unenriched > 0
+                or (total_rec > 0 and int(st.get("archive_processed") or 0) < total_rec)
+            ):
                 lines.append("\n💡 发送 /resume 即可从断点继续执行。")
 
         await self.send_message(chat_id, "\n".join(lines), reply_to_message_id=user_msg_id)
 
-    async def _handle_resume_command(
-        self, chat_id: int, user_msg_id: int, arg: str
-    ) -> None:
+    async def _handle_resume_command(self, chat_id: int, user_msg_id: int, arg: str) -> None:
         st = self._read_overnight_status()
         if st is not None:
             pid = st.get("pid")
@@ -1694,11 +1680,14 @@ class TelegramBot:
             "6",
         ]
         if resume_batch_file is not None:
+            assert st is not None  # A batch file is selected only from a loaded status.
             cmd.extend(["--input", str(resume_batch_file)])
             mode_desc = f"断点续跑未完成的存档批次（剩余约 {int(st.get('total_records', 0)) - int(st.get('archive_processed', 0))} 条）+ AGY 整理"
         else:
             cmd.append("--enrich-only")
-            count_text = f"最多 {enrich_limit} 篇" if enrich_limit > 0 else f"全部 {remaining_unenriched} 篇"
+            count_text = (
+                f"最多 {enrich_limit} 篇" if enrich_limit > 0 else f"全部 {remaining_unenriched} 篇"
+            )
             mode_desc = f"继续用 AGY 整理待整理文章（{count_text}，满额自动休眠 2 小时续跑）"
 
         log_path = Path(self.settings.data_dir) / "overnight_import.log"
@@ -1761,9 +1750,7 @@ class TelegramBot:
         sender = callback_query.get("from") or {}
         user_id = sender.get("id")
         if not self.is_allowed(user_id if isinstance(user_id, int) else None):
-            logger.debug(
-                "Ignoring Telegram callback_query from unauthorized user_id=%s", user_id
-            )
+            logger.debug("Ignoring Telegram callback_query from unauthorized user_id=%s", user_id)
             return
 
         cb_id = str(callback_query.get("id") or "")
@@ -1872,7 +1859,10 @@ class TelegramBot:
 
             if isinstance(chat_id, int):
                 cleaned = (output or "").strip()
-                if not cleaned or cleaned.strip("`\"'").rstrip(".。!！").strip().upper() == "HEARTBEAT_OK":
+                if (
+                    not cleaned
+                    or cleaned.strip("`\"'").rstrip(".。!！").strip().upper() == "HEARTBEAT_OK"
+                ):
                     await self.send_message(
                         chat_id,
                         f"✅ 任务「{html.escape(job.name)}」已执行完毕（无需要推送的新内容）。",

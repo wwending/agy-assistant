@@ -60,7 +60,10 @@ def main() -> None:
     # Archive old failures file before retrying so new failures reflect accurate post-fix reasons
     backup_path = settings.data_dir / "overnight_failures.prev.json"
     failures_path.replace(backup_path)
-    print(f"Prepared {len(to_retry)} unique unarchived articles for retry -> {retry_batch_path}", flush=True)
+    print(
+        f"Prepared {len(to_retry)} unique unarchived articles for retry -> {retry_batch_path}",
+        flush=True,
+    )
 
     if not to_retry:
         return
