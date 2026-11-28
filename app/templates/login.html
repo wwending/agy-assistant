@@ -25,6 +25,12 @@
       <div class="alert alert-error">{{ error }}</div>
       {% endif %}
 
+      {% if not password_configured %}
+      <div class="alert alert-warning">
+        当前尚未设置网页密码。请在 Telegram 或 QQ 私聊机器人发送 <code>/weblogin</code> 获取一次性登录码，或在服务器运行 <code>python -m app.cli set-password</code>。
+      </div>
+      {% endif %}
+
       <form class="login-form" method="post" action="/login">
         <input type="hidden" name="next" value="{{ next_url }}" />
         <input
@@ -38,6 +44,30 @@
         />
         <button type="submit" class="btn btn-primary" style="width:100%;">进入知识库</button>
       </form>
+
+      <details class="login-recovery" {% if show_code_panel %}open{% endif %}>
+        <summary>忘记密码？使用一次性登录码</summary>
+        <div class="login-recovery-body">
+          <p class="field-hint">
+            在 Telegram 或 QQ 给你的机器人发送 <code>/weblogin</code>，即可获取 5 分钟内有效的一次性登录码。
+          </p>
+          {% if code_error %}
+          <div class="alert alert-error">{{ code_error }}</div>
+          {% endif %}
+          <form class="login-form" method="post" action="/login/code">
+            <input type="hidden" name="next" value="{{ next_url }}" />
+            <input
+              class="input input-code"
+              type="text"
+              name="code"
+              placeholder="例如：ABCD-EFGH"
+              autocomplete="one-time-code"
+              required
+            />
+            <button type="submit" class="btn btn-secondary" style="width:100%;">使用一次性登录码登录</button>
+          </form>
+        </div>
+      </details>
     </div>
   </div>
 </body>

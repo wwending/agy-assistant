@@ -39,6 +39,7 @@ if TYPE_CHECKING:
     from app.agy_runner import AgyRunner, AgyStreamEvent, AgyTurnResult
     from app.backends.base import ChatBackend
     from app.scheduler import ProactiveScheduler, ScheduledJob
+    from app.web_auth import WebAuthStore
 
 logger = logging.getLogger(__name__)
 
@@ -77,6 +78,7 @@ KNOWN_BOT_COMMANDS: frozenset[str] = frozenset(
         "/deep",
         "/stop",
         "/jobs",
+        "/weblogin",
     }
 )
 
@@ -451,6 +453,7 @@ class TelegramBot:
         scheduler: ProactiveScheduler | None = None,
         client: httpx.AsyncClient | None = None,
         *,
+        web_auth: WebAuthStore | None = None,
         plugin_manager: PluginManager | None = None,
         plugin_context: PluginContext | None = None,
     ) -> None:
@@ -459,6 +462,7 @@ class TelegramBot:
         self.storage = service.storage
         self.agy_runner = agy_runner
         self.scheduler = scheduler
+        self.web_auth = web_auth
         self.plugin_manager = plugin_manager
         self.plugin_context = plugin_context
         self._external_client = client
@@ -1368,6 +1372,7 @@ class TelegramBot:
                 "/accounts — 查看已收录的公众号\n"
                 "/search 关键词 — 检索知识库\n"
                 "/reenrich — 回复文章卡片重新整理\n"
+                "/weblogin — 获取网页端一次性登录链接与登录码（5 分钟有效）\n"
                 f"/status — 查看知识库、{safe_name} 与后台任务状态\n"
                 "/resume [篇数] — 续跑未完成的导入或待整理文章"
             )
@@ -1591,6 +1596,10 @@ class TelegramBot:
             await self._handle_status_command(chat_id, user_msg_id)
             return
 
+        if cmd == "/weblogin":
+            await self._handle_weblogin_command(chat_id, user_msg_id)
+            return
+
         if cmd == "/resume":
             await self._handle_resume_command(chat_id, user_msg_id, arg)
             return
@@ -1722,6 +1731,33 @@ class TelegramBot:
             return data if isinstance(data, dict) else None
         except Exception:
             return None
+
+    async def _handle_weblogin_command(self, chat_id: int, user_msg_id: int) -> None:
+        if self.web_auth is None:
+            await self.send_message(
+                chat_id,
+                "当前未启用网页一次性登录服务。",
+                reply_to_message_id=user_msg_id,
+            )
+            return
+
+        token, code, _expires_at = self.web_auth.create_one_time_login("telegram", ttl_seconds=300)
+        login_url = f"{self.settings.normalized_base_url}/login/one-time?token={token}"
+        safe_url = html.escape(login_url, quote=True)
+        safe_code = html.escape(code)
+        text = (
+            "<b>🔐 网页知识库一次性登录</b>\n\n"
+            f'• 登录链接：<a href="{safe_url}">点此确认登录知识库</a>\n'
+            f"• 一次性登录码：<code>{safe_code}</code>\n\n"
+            "• 有效期：<b>5 分钟</b>，仅限单次使用（在页面点击确认后才生效）\n"
+            "• 登录后 <b>10 分钟</b>内，可前往 <code>/settings</code> 页面免旧密码直接重设网页密码。"
+        )
+        await self.send_message(
+            chat_id,
+            text,
+            reply_to_message_id=user_msg_id,
+            disable_web_page_preview=True,
+        )
 
     async def _handle_status_command(self, chat_id: int, user_msg_id: int) -> None:
         accounts = self.storage.list_official_accounts()

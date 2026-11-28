@@ -1,0 +1,145 @@
+{% extends "base.html" %}
+{% block title %}设置 · 微信文章知识库{% endblock %}
+
+{% block content %}
+<div class="settings-header">
+  <div>
+    <h1 class="settings-title">设置</h1>
+    <p class="settings-subtitle">管理网页访问密码、浏览器会话安全与系统运行状态。</p>
+  </div>
+  <a href="/" style="font-size:14px;">← 返回全部文章</a>
+</div>
+
+{% if notice_text %}
+<div class="alert alert-info">{{ notice_text }}</div>
+{% endif %}
+
+{% if is_default_password %}
+<div class="alert alert-warning">
+  当前仍在使用默认弱密码（<code>change-me</code>），建议立即在下方修改为至少 {{ min_password_length }} 位的个人密码。
+</div>
+{% endif %}
+
+<div class="settings-stack">
+  <section class="panel settings-card" aria-labelledby="settings-password-heading">
+    <div class="panel-header">
+      <h2 class="panel-title" id="settings-password-heading">修改网页密码</h2>
+      <span class="status-badge {% if has_custom_password %}status-enriched{% else %}status-pending{% endif %}">
+        {% if has_custom_password %}已使用独立密码{% else %}使用初始配置密码{% endif %}
+      </span>
+    </div>
+
+    {% if recovery_active %}
+    <div class="alert alert-info">
+      已通过受信任频道一次性登录，当前可免输旧密码直接重设新密码（剩余约 {{ recovery_minutes }} 分钟）。
+    </div>
+    {% endif %}
+
+    {% if password_error %}
+    <div class="alert alert-error">{{ password_error }}</div>
+    {% endif %}
+
+    <form class="settings-form" method="post" action="/settings/password">
+      {% if not recovery_active %}
+      <div class="field-group">
+        <label class="field-label" for="current-password">当前密码</label>
+        <input
+          id="current-password"
+          class="input"
+          type="password"
+          name="current_password"
+          autocomplete="current-password"
+          placeholder="请输入当前网页密码"
+          required
+        />
+      </div>
+      {% endif %}
+
+      <div class="field-group">
+        <label class="field-label" for="new-password">新密码（至少 {{ min_password_length }} 位）</label>
+        <input
+          id="new-password"
+          class="input"
+          type="password"
+          name="new_password"
+          autocomplete="new-password"
+          minlength="{{ min_password_length }}"
+          placeholder="请输入至少 {{ min_password_length }} 位的新密码"
+          required
+        />
+      </div>
+
+      <div class="field-group">
+        <label class="field-label" for="confirm-password">确认新密码</label>
+        <input
+          id="confirm-password"
+          class="input"
+          type="password"
+          name="confirm_password"
+          autocomplete="new-password"
+          minlength="{{ min_password_length }}"
+          placeholder="请再次输入新密码"
+          required
+        />
+      </div>
+
+      <div class="settings-actions">
+        <button type="submit" class="btn btn-primary">保存新密码</button>
+        <span class="field-hint">新密码以加盐 scrypt 哈希保存在 SQLite 中，容器重建后仍有效；修改后将自动退出其他浏览器。</span>
+      </div>
+    </form>
+  </section>
+
+  <section class="panel settings-card" aria-labelledby="settings-session-heading">
+    <div class="panel-header">
+      <h2 class="panel-title" id="settings-session-heading">会话安全</h2>
+    </div>
+    <p class="settings-desc">
+      使除当前浏览器外的所有网页登录会话立即失效。此操作仅影响浏览器 Cookie 会话，<strong>不影响 Telegram / QQ 机器人和 MCP 访问</strong>。
+    </p>
+    <form method="post" action="/settings/logout-others">
+      <button type="submit" class="btn btn-danger">退出所有其他设备</button>
+    </form>
+  </section>
+
+  <section class="panel settings-card" aria-labelledby="settings-overview-heading">
+    <div class="panel-header">
+      <h2 class="panel-title" id="settings-overview-heading">系统运行概览（只读）</h2>
+    </div>
+    <dl class="overview-grid">
+      <div class="overview-item">
+        <dt class="overview-label">当前 AI 后端</dt>
+        <dd class="overview-value"><code>{{ ai_backend_name }}</code></dd>
+      </div>
+      <div class="overview-item">
+        <dt class="overview-label">已启用频道</dt>
+        <dd class="overview-value">
+          {% if enabled_channels %}
+            {% for ch in enabled_channels %}
+            <span class="status-badge status-enriched">{{ ch }}</span>
+            {% endfor %}
+          {% else %}
+            <span class="status-badge status-pending">仅网页端</span>
+          {% endif %}
+        </dd>
+      </div>
+      <div class="overview-item">
+        <dt class="overview-label">文章总数</dt>
+        <dd class="overview-value">{{ total_articles }} 篇</dd>
+      </div>
+      <div class="overview-item">
+        <dt class="overview-label">已收录公众号</dt>
+        <dd class="overview-value">{{ accounts_count }} 个</dd>
+      </div>
+      <div class="overview-item">
+        <dt class="overview-label">待整理文章</dt>
+        <dd class="overview-value">{{ unenriched_count }} 篇</dd>
+      </div>
+      <div class="overview-item">
+        <dt class="overview-label">恢复登录方式</dt>
+        <dd class="overview-value">受信任频道发送 <code>/weblogin</code></dd>
+      </div>
+    </dl>
+  </section>
+</div>
+{% endblock %}

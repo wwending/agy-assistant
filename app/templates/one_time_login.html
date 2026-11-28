@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>一次性登录确认 · 微信文章知识库</title>
+  <link rel="stylesheet" href="/static/style.css" />
+  <script>
+    (function () {
+      var saved = localStorage.getItem("kb_theme");
+      if (saved === "dark" || saved === "light") {
+        document.documentElement.setAttribute("data-theme", saved);
+      }
+    })();
+  </script>
+</head>
+<body>
+  <div class="login-page">
+    <div class="login-card">
+      <div class="brand-mark">文</div>
+      <h1 class="login-title">一次性安全登录</h1>
+
+      {% if valid %}
+      <p class="login-subtitle">
+        点击下方按钮即可登录私人微信文章知识库。此链接仅限单次使用，登录后 10 分钟内可在「设置」页免旧密码重设网页密码。
+      </p>
+      <form class="login-form" method="post" action="/login/one-time">
+        <input type="hidden" name="token" value="{{ token }}" />
+        <button type="submit" class="btn btn-primary" style="width:100%;">确认登录知识库</button>
+      </form>
+      <p class="field-hint" style="margin-top:14px;text-align:center;">
+        <a href="/login">返回密码登录</a>
+      </p>
+      {% else %}
+      <div class="alert alert-error" style="margin-top:16px;">{{ error }}</div>
+      <a href="/login" class="btn btn-secondary" style="width:100%;">返回登录页</a>
+      {% endif %}
+    </div>
+  </div>
+</body>
+</html>

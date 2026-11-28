@@ -34,6 +34,7 @@ from app.service import ArticleService
 from app.storage import ArticleStorage
 from app.telegram_bot import TelegramBot
 from app.web import create_web_router
+from app.web_auth import WebAuthStore
 
 logger = logging.getLogger(__name__)
 
@@ -78,9 +79,11 @@ def create_app(
         storage = svc.storage
 
     sched = scheduler or ProactiveScheduler(settings=cfg, runner=runner)
+    web_auth = WebAuthStore(cfg)
 
     if explicit_config:
         storage.init_db()
+        web_auth.init_db()
         runner.init_db()
         sched.init_db()
 
@@ -98,6 +101,7 @@ def create_app(
         service=svc,
         agy_runner=runner,
         scheduler=sched,
+        web_auth=web_auth,
         channel_registry=channel_registry,
         plugin_manager=plugin_manager,
         plugin_context=plugin_context,
@@ -108,6 +112,7 @@ def create_app(
         service=svc,
         agy_runner=runner,
         scheduler=sched,
+        web_auth=web_auth,
         plugin_manager=plugin_manager,
         plugin_context=plugin_context,
     )
@@ -136,6 +141,7 @@ def create_app(
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         storage.init_db()
+        web_auth.init_db()
         runner.init_db()
         sched.init_db()
         sched.seed_default_jobs()
@@ -174,6 +180,7 @@ def create_app(
     application.state.router = router
     application.state.telegram_channel = telegram_channel
     application.state.qq_channel = qq_channel
+    application.state.web_auth = web_auth
 
     if STATIC_DIR.is_dir():
         application.mount(
@@ -184,7 +191,7 @@ def create_app(
 
     application.include_router(create_mcp_router(settings=cfg, storage=storage))
     application.include_router(create_scheduler_mcp_router(settings=cfg, scheduler=sched))
-    application.include_router(create_web_router(settings=cfg, service=svc))
+    application.include_router(create_web_router(settings=cfg, service=svc, web_auth=web_auth))
 
     return application
 

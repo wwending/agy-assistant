@@ -44,6 +44,7 @@ _COMMAND_HELP = {
     "/search <query>": "搜索文章",
     "/note <content>": "给最近收录的文章添加笔记",
     "/jobs": "查看主动任务",
+    "/weblogin": "获取网页端一次性登录链接与登录码",
 }
 _CORE_COMMANDS = {usage.split()[0] for usage in _COMMAND_HELP}
 
@@ -128,6 +129,12 @@ class ArticleServiceProtocol(Protocol):
     ) -> tuple[ArticleDetail | None, Annotation | None]: ...
 
 
+class WebAuthProtocol(Protocol):
+    def create_one_time_login(
+        self, source_channel: str, ttl_seconds: int = 300
+    ) -> tuple[str, str, str]: ...
+
+
 def extract_urls(text: str) -> list[str]:
     urls = (match.rstrip(_TRAILING_PUNCT) for match in _URL.findall(text))
     return list(dict.fromkeys(url for url in urls if not url.endswith("://")))
@@ -170,6 +177,7 @@ class AssistantRouter:
         service: ArticleServiceProtocol | None = None,
         agy_runner: RunnerProtocol | None = None,
         scheduler: SchedulerProtocol | None = None,
+        web_auth: WebAuthProtocol | None = None,
         stream_edit_interval: float = 2.0,
         stream_edit_min_delta: int = 60,
     ) -> None:
@@ -179,6 +187,7 @@ class AssistantRouter:
         self.service = service
         self.agy_runner = agy_runner
         self.scheduler = scheduler
+        self.web_auth = web_auth
         self.stream_edit_interval = stream_edit_interval
         self.stream_edit_min_delta = stream_edit_min_delta
         self.plugin_context = (
@@ -305,6 +314,8 @@ class AssistantRouter:
             text = self._format_status(msg.session_key)
         elif command == "/jobs":
             text = self._format_jobs()
+        elif command == "/weblogin":
+            text = self._format_weblogin(channel, msg)
         elif command in {"/recent", "/accounts", "/search", "/note"}:
             text = self._article_command(command, arg, msg.channel)
         elif command == "/deep" and not arg:
@@ -388,6 +399,34 @@ class AssistantRouter:
             state = "启用" if job.enabled else "停用"
             lines.append(f"• {job.name} · {state} · {job.schedule_expr} · {target or '未指定目标'}")
         return "\n".join(lines) or "暂无主动任务。"
+
+    def _format_weblogin(self, channel: Channel, msg: InboundMessage) -> str:
+        if self.web_auth is None:
+            return "网页登录服务暂不可用。"
+        token, code, _expires_at = self.web_auth.create_one_time_login(msg.channel, ttl_seconds=300)
+        login_url = f"{self.settings.normalized_base_url}/login/one-time?token={token}"
+        caps = channel.capabilities
+        allow_urls = bool(caps.allows_plain_urls)
+        if channel.name == "qq":
+            allow_urls = allow_urls and bool(self.settings.qq_allow_outbound_urls)
+
+        lines = ["🔐 网页知识库一次性登录（5 分钟内有效，仅限单次使用）"]
+        if allow_urls:
+            if caps.supports_markdown and (
+                channel.name != "qq" or bool(self.settings.qq_enable_markdown)
+            ):
+                lines.append(f"登录链接：[点此确认登录知识库]({login_url})")
+            else:
+                lines.append(f"登录链接：{login_url}")
+            lines.append(f"备用登录码：{code}")
+            lines.append("也可在登录页点击「忘记密码？使用一次性登录码」输入上方登录码。")
+        else:
+            lines.append(f"一次性登录码：{code}")
+            lines.append(
+                "请打开知识库 /login 页面，点击「忘记密码？使用一次性登录码」并输入上方登录码。"
+            )
+        lines.append("登录后 10 分钟内，可前往 /settings 页面免旧密码直接重设网页密码。")
+        return "\n".join(lines)
 
     def _article_command(self, command: str, arg: str, channel_name: str) -> str:
         if self.service is None:
