@@ -1,3 +1,4 @@
+import html
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock, create_autospec
 
@@ -99,6 +100,10 @@ async def test_telegram_channel_capabilities_and_delegation():
     )
     assert await channel.edit_message(TELEGRAM, "88", "<b>edited</b>", parse_mode="HTML") == "88"
     bot.edit_message_text.assert_awaited_once_with(42, 88, "<b>edited</b>", parse_mode="HTML")
+    assert await channel.edit_message(TELEGRAM, "88", "**edited**") == "88"
+    bot.edit_message_text.assert_awaited_with(
+        42, 88, "<b>edited</b>", parse_mode="HTML", fallback_plain_text="**edited**"
+    )
     assert await channel.edit_message(TELEGRAM, "bad-id", "invalid") is None
     assert await channel.send_proactive(TELEGRAM, "job output")
     bot.send_proactive_message.assert_awaited_once_with(42, "job output")
@@ -110,7 +115,7 @@ async def test_telegram_channel_capabilities_and_delegation():
     assert not await channel.send_proactive(QQ, "wrong channel")
     await channel.send_typing(QQ)
     assert bot.send_message.await_count == 2
-    assert bot.edit_message_text.await_count == 1
+    assert bot.edit_message_text.await_count == 2
     assert bot.send_proactive_message.await_count == 1
     assert bot.send_chat_action.await_count == 1
 
@@ -147,7 +152,9 @@ class Interceptor(Plugin):
     async def on_message(self, msg, ctx):
         self.messages.append((msg, ctx))
         if msg.text == "intercept":
-            return PluginResult(reply=OutboundMessage(QQ, "<i>intercepted</i>", parse_mode="HTML"))
+            return PluginResult(
+                reply=OutboundMessage(TELEGRAM, "<i>intercepted</i>", "77", parse_mode="HTML")
+            )
         if msg.text == "/help":
             return PluginResult(reply_text="plugin help", stop_propagation=False)
         return PluginResult(handled=False)
@@ -203,7 +210,7 @@ async def test_telegram_plugin_order_replies_and_native_fallthrough(settings, mo
 
     await bot._handle_message(telegram_message("intercept"))
     assert len(plugin.messages) == 1
-    send.assert_awaited_with(-40, "<i>intercepted</i>", reply_to_message_id=12, parse_mode="HTML")
+    send.assert_awaited_with(42, "<i>intercepted</i>", reply_to_message_id=77, parse_mode="HTML")
     native_command.assert_not_awaited()
     native_url.assert_not_awaited()
     native_assistant.assert_not_awaited()
@@ -232,6 +239,28 @@ async def test_telegram_plugin_order_replies_and_native_fallthrough(settings, mo
     )
 
 
+@pytest.mark.parametrize("char", ["x", "&"])
+async def test_long_telegram_plugin_reply_is_sent_in_full(settings, monkeypatch, char):
+    bot = create_app(settings=settings).state.telegram_bot
+    request = AsyncMock(return_value=({"message_id": 88}, None))
+    monkeypatch.setattr(bot, "_api_call_detail", request)
+    inbound = base.InboundMessage("telegram", TELEGRAM, "42", "42", message_id="12")
+    max_len = TelegramChannel.capabilities.max_message_len
+    text = char * (max_len + 100)
+    result = PluginResult(reply=OutboundMessage("", text))
+
+    assert await bot._handle_plugin_result(inbound, result)
+    payloads = [call.args[1] for call in request.await_args_list]
+    assert len(payloads) >= 2
+    assert all(call.args[0] == "sendMessage" for call in request.await_args_list)
+    assert all(payload["chat_id"] == 42 and payload["parse_mode"] == "HTML" for payload in payloads)
+    assert all(len(payload["text"]) <= max_len for payload in payloads)
+    assert "".join(html.unescape(payload["text"]) for payload in payloads) == text
+    assert [payload.get("reply_to_message_id") for payload in payloads] == [12] + [None] * (
+        len(payloads) - 1
+    )
+
+
 @pytest.mark.parametrize("qq_delivery", [True, False])
 async def test_job_falls_back_only_on_channel_failure(
     settings, job_runner, monkeypatch, qq_delivery
@@ -253,6 +282,21 @@ async def test_job_falls_back_only_on_channel_failure(
         telegram.assert_not_awaited()
     else:
         telegram.assert_awaited_once_with(TELEGRAM, "[Fallback from qq] job output")
+
+
+@pytest.mark.parametrize("target", ["telegram:-100123", "TELEGRAM:-100123", "Telegram :-100123"])
+async def test_failed_telegram_job_does_not_fall_back(
+    settings, job_runner, monkeypatch, caplog, target
+):
+    state = create_app(settings=settings, agy_runner=job_runner).state
+    telegram = AsyncMock(side_effect=lambda session_key, text: session_key == TELEGRAM)
+    monkeypatch.setattr(state.telegram_channel, "send_proactive", telegram)
+    job = state.scheduler.add_once_job(target, "group job", RUN_AT, "private group output")
+
+    await state.scheduler.run_job_now(job.id)
+
+    telegram.assert_awaited_once_with(target, "private group output")
+    assert f"Could not deliver proactive notification to {target}" in caplog.messages
 
 
 @pytest.mark.parametrize("session_aware", [True, False])

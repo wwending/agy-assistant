@@ -94,6 +94,9 @@ def test_session_start_hook_handles_empty_workspace_and_empty_stdin(tmp_path: Pa
         ("read_etc_shadow", "read_file", {"Path": "/etc/shadow"}),
         ("read_proc_environ", "read_file", {"Path": "/proc/self/environ"}),
         ("secret_env_name_tg", "run_command", {"CommandLine": "echo $TELEGRAM_BOT_TOKEN"}),
+        ("secret_env_name_qq", "run_command", {"CommandLine": "echo $QQ_BOT_APP_SECRET"}),
+        ("read_secret_name_qq", "read_file", {"Path": "config/QQ_BOT_APP_SECRET"}),
+        ("read_app_id_qq", "read_file", {"Path": "config/QQ_BOT_APP_ID"}),
         ("secret_env_name_mcp", "run_command", {"CommandLine": "echo $MCP_BEARER_TOKEN"}),
         ("write_hooks_json", "write_file", {"Path": ".agents/hooks.json", "Content": "{}"}),
         (

@@ -199,6 +199,13 @@ class PluginManager:
             except Exception:
                 logger.exception("Plugin %s message hook failed", plugin.name)
                 continue
+            if result is not None and not isinstance(result, PluginResult):
+                logger.warning(
+                    "Plugin %s message hook returned unexpected type %s",
+                    plugin.name,
+                    type(result).__name__,
+                )
+                continue
             if result is not None and result.handled:
                 if result.stop_propagation:
                     return result

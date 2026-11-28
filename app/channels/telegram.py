@@ -65,6 +65,8 @@ class TelegramChannel(Channel):
     async def edit_message(
         self, session_key: str, message_id: str, text: str, *, parse_mode: str | None = None
     ) -> str | None:
+        from app.telegram_bot import markdown_to_telegram_html
+
         chat_id = extract_legacy_telegram_chat_id(session_key)
         if chat_id is None:
             return None
@@ -72,9 +74,18 @@ class TelegramChannel(Channel):
             telegram_message_id = int(message_id)
         except ValueError:
             return None
-        edited_id = await self.bot.edit_message_text(
-            chat_id, telegram_message_id, text, parse_mode=parse_mode
-        )
+        if parse_mode is None:
+            edited_id = await self.bot.edit_message_text(
+                chat_id,
+                telegram_message_id,
+                markdown_to_telegram_html(text),
+                parse_mode="HTML",
+                fallback_plain_text=text,
+            )
+        else:
+            edited_id = await self.bot.edit_message_text(
+                chat_id, telegram_message_id, text, parse_mode=parse_mode
+            )
         return str(edited_id) if edited_id is not None else None
 
     async def send_proactive(self, session_key: str, text: str) -> bool:

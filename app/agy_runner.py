@@ -1033,22 +1033,29 @@ class AgyRunner:
 
         if stateless:
             async with self._global_semaphore:
-                selected_model = (
-                    resolve_model_name(model_override, self.settings.agy_routine_model)
-                    if model_override
-                    else (
-                        self.settings.agy_deep_model if force_deep else self.settings.agy_chat_model
+                prev_session_key = self.active_session_key
+                self.active_session_key = session_key
+                try:
+                    selected_model = (
+                        resolve_model_name(model_override, self.settings.agy_routine_model)
+                        if model_override
+                        else (
+                            self.settings.agy_deep_model
+                            if force_deep
+                            else self.settings.agy_chat_model
+                        )
                     )
-                )
-                return await self._run_cli_turn(
-                    session_key=session_key,
-                    prompt=prompt,
-                    model=selected_model,
-                    conversation_id=None,
-                    disable_slash_commands=disable_slash_commands,
-                    upgraded_to_deep=bool(force_deep and not model_override),
-                    on_event=on_event,
-                )
+                    return await self._run_cli_turn(
+                        session_key=session_key,
+                        prompt=prompt,
+                        model=selected_model,
+                        conversation_id=None,
+                        disable_slash_commands=disable_slash_commands,
+                        upgraded_to_deep=bool(force_deep and not model_override),
+                        on_event=on_event,
+                    )
+                finally:
+                    self.active_session_key = prev_session_key
 
         chat_lock = self._get_chat_lock(session_key)
         async with chat_lock:

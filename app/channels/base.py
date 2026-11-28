@@ -31,9 +31,10 @@ def normalize_session_key(key_or_chat_id: int | str, default_channel: str = "tel
     raw = str(key_or_chat_id).strip()
     if not raw:
         raise ValueError("Session key cannot be empty")
-    if ":" in raw:
-        return raw
-    return f"{default_channel.strip().lower()}:{raw}"
+    key = raw if ":" in raw else f"{default_channel.strip().lower()}:{raw}"
+    if not all(segment.strip() for segment in key.split(":", 2)):
+        raise ValueError("Session key requires a channel, target ID, and a non-empty scope if used")
+    return key
 
 
 def make_session_key(channel: str, target_id: str | int, scope: str | None = None) -> str:
@@ -51,8 +52,6 @@ def parse_session_key(session_key: str) -> tuple[str, str | None, str]:
     channel, *parts = normalize_session_key(session_key).split(":", 2)
     scope = parts[0] if len(parts) == 2 else None
     target = parts[-1]
-    if not channel.strip() or not target.strip() or (scope is not None and not scope.strip()):
-        raise ValueError("Session key requires a channel, target ID, and a non-empty scope if used")
     return channel, scope, target
 
 
@@ -61,7 +60,8 @@ def extract_legacy_telegram_chat_id(session_key: str) -> int | None:
     if not isinstance(session_key, str):
         return None
     key = session_key.strip()
-    target = key.removeprefix("telegram:")
+    prefix = "telegram:"
+    target = key[len(prefix) :] if key.lower().startswith(prefix) else key
     if re.fullmatch(r"-?\d+" if key != target else r"-\d+", target):
         try:
             return int(target)

@@ -15,7 +15,12 @@ from typing import TYPE_CHECKING, Any
 
 import httpx
 
-from app.channels.base import InboundMessage, OutboundMessage, make_session_key
+from app.channels.base import (
+    InboundMessage,
+    OutboundMessage,
+    make_session_key,
+    split_message_chunks,
+)
 from app.channels.registry import ChannelRegistry
 from app.channels.router import parse_command
 from app.channels.telegram import TelegramChannel
@@ -842,14 +847,30 @@ class TelegramBot:
         reply = result.reply
         text = reply.text if reply is not None else result.reply_text
         if text:
-            await TelegramChannel(self).send_message(
-                OutboundMessage(
-                    session_key=inbound.session_key,
-                    text=text,
-                    reply_to_message_id=inbound.message_id,
-                    parse_mode=reply.parse_mode if reply is not None else None,
+            session_key = (reply.session_key if reply is not None else "") or inbound.session_key
+            reply_to_message_id = inbound.message_id
+            if reply is not None and reply.reply_to_message_id is not None:
+                reply_to_message_id = reply.reply_to_message_id
+            parse_mode = reply.parse_mode if reply is not None else None
+            channel = TelegramChannel(self)
+            max_len = channel.capabilities.max_message_len
+            chunk_len = max_len
+            chunks = split_message_chunks(text, chunk_len)
+            # Escaping and formatting can grow Markdown beyond the transport's truncation limit.
+            while parse_mode is None and any(
+                len(markdown_to_telegram_html(chunk)) > max_len for chunk in chunks
+            ):
+                chunk_len //= 2
+                chunks = split_message_chunks(text, chunk_len)
+            for index, chunk in enumerate(chunks):
+                await channel.send_message(
+                    OutboundMessage(
+                        session_key=session_key,
+                        text=chunk,
+                        reply_to_message_id=reply_to_message_id if index == 0 else None,
+                        parse_mode=parse_mode,
+                    )
                 )
-            )
         return result.stop_propagation
 
     async def _download_telegram_media(

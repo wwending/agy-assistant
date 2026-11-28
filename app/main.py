@@ -10,7 +10,7 @@ from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
 
 from app.agy_runner import AgyRunner
-from app.channels import AssistantRouter, ChannelRegistry, TelegramChannel
+from app.channels import AssistantRouter, ChannelRegistry, TelegramChannel, parse_session_key
 from app.config import Settings, get_settings
 from app.enricher import AgyEnricher
 from app.mcp_server import create_mcp_router
@@ -94,9 +94,15 @@ def create_app(
     if sched.notify_session_callback is None and sched.notify_callback is None:
 
         async def notify_session(session_key: str, text: str) -> None:
-            await channel_registry.send_proactive(
-                session_key, text, fallback_session_key=cfg.primary_telegram_session_key
+            channel, _, _ = parse_session_key(session_key)
+            fallback_session_key = (
+                cfg.primary_telegram_session_key if channel.strip().lower() != "telegram" else None
             )
+            delivered, target_key = await channel_registry.send_proactive(
+                session_key, text, fallback_session_key=fallback_session_key
+            )
+            if not delivered:
+                logger.warning("Could not deliver proactive notification to %s", target_key)
 
         sched.notify_session_callback = notify_session
     svc.add_on_enriched_callback(telegram_bot.on_enriched)

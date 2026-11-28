@@ -69,7 +69,6 @@ def success_event(conversation_id: str, response: str) -> dict[str, Any]:
         ("local-user", "telegram:local-user", None),
         ("telegram:+1", "telegram:+1", None),
         ("telegram: 1", "telegram: 1", None),
-        ("telegram:", "telegram:", None),
         ("custom:one:two", "custom:one:two", None),
     ],
 )
@@ -221,10 +220,10 @@ async def test_active_origin_is_restored_when_cli_raises(
     settings: Settings, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     runner = AgyRunner(settings)
+    runner.active_session_key = QQ_GROUP
 
     async def fail(*, session_key: str, **kwargs: Any) -> None:
-        expected = None if kwargs["prompt"] == "stateless" else session_key
-        assert runner.active_session_key == expected
+        assert runner.active_session_key == session_key == QQ_USER
         raise RuntimeError("CLI failed")
 
     monkeypatch.setattr(runner, "_run_cli_turn", fail)
@@ -233,7 +232,7 @@ async def test_active_origin_is_restored_when_cli_raises(
             await runner.run_turn(
                 QQ_USER, "stateless" if stateless else "interactive", stateless=stateless
             )
-        assert runner.active_session_key is None
+        assert runner.active_session_key == QQ_GROUP
     assert runner.list_sessions() == []
 
 
@@ -392,7 +391,7 @@ async def test_scheduler_delivers_only_to_the_job_target(
     def stream(
         *, session_key: str, chat_id: int | str, conversation_id: str | None, prompt: str
     ) -> list[dict[str, Any]]:
-        assert runner.active_session_key is None
+        assert runner.active_session_key == session_key
         seen.append((session_key, chat_id, conversation_id))
         return [success_event("stateless-conversation", prompt)]
 
@@ -460,7 +459,8 @@ async def test_scheduler_delivers_only_to_the_job_target(
     assert runner.list_sessions() == []
 
 
-async def test_mcp_binds_targets_during_a_real_interactive_turn(settings: Settings) -> None:
+@pytest.mark.parametrize("stateless", [False, True])
+async def test_mcp_binds_targets_during_a_real_turn(settings: Settings, stateless: bool) -> None:
     def rpc(method: str, **params: Any) -> dict[str, Any]:
         response = client.post(
             "/mcp/scheduler",
@@ -525,7 +525,7 @@ async def test_mcp_binds_targets_during_a_real_interactive_turn(settings: Settin
             assert schema["properties"]["chat_id"]["type"] == "integer"
             assert not {"target_session_key", "chat_id"}.intersection(schema.get("required", []))
 
-        result = await runner.run_turn(QQ_USER, "create reminders")
+        result = await runner.run_turn(QQ_USER, "create reminders", stateless=stateless)
         assert result.status == "SUCCESS", result.error
         assert runner.active_session_key is None
         fallback = make_reminder()

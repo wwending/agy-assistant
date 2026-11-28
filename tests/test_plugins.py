@@ -196,6 +196,20 @@ async def test_hook_and_command_failures_are_isolated(msg, ctx, caplog):
         assert failure in caplog.text
 
 
+async def test_unexpected_message_hook_results_are_isolated(msg, ctx, caplog):
+    calls = []
+    manager = PluginManager()
+    manager.register(Middleware("bad str", 10, calls, result="unexpected"))
+    manager.register(Middleware("bad int", 20, calls, result=1))
+    expected = PluginResult(reply_text="worked")
+    manager.register(Middleware("healthy", 30, calls, result=expected))
+
+    assert await manager.dispatch_message(msg, ctx) is expected
+    assert calls == [("message", name) for name in ("bad str", "bad int", "healthy")]
+    assert "Plugin bad str message hook returned unexpected type str" in caplog.messages
+    assert "Plugin bad int message hook returned unexpected type int" in caplog.messages
+
+
 def write_plugin(path: Path, source: str) -> None:
     path.write_text(dedent(source), encoding="utf-8")
 

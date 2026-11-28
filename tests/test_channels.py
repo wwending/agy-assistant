@@ -55,6 +55,14 @@ def test_normalize_rejects_empty_and_bool(invalid):
         normalize_session_key(invalid)
 
 
+@pytest.mark.parametrize(
+    "key", [":", ":abc", "telegram:", "qq:", "qq::abc", "qq:c2c:", " :abc", "qq: :abc"]
+)
+def test_normalize_rejects_missing_session_key_segments(key):
+    with pytest.raises(ValueError):
+        normalize_session_key(key)
+
+
 def test_make_session_key_normalizes_segments():
     assert make_session_key(" QQ ", " AbC ", " C2C ") == "qq:c2c:AbC"
     assert make_session_key(" Telegram ", -10) == "telegram:-10"
@@ -91,7 +99,10 @@ def test_parse_invalid_session_key(key):
     [
         ("telegram:123", 123),
         ("telegram:-55", -55),
-        ("-30", -30),
+        ("TELEGRAM:123", 123),
+        ("Telegram:-100123", -100123),
+        ("-100123", -100123),
+        ("123", None),
         ("qq:c2c:123", None),
         ("telegram:abc", None),
         ("telegram:", None),
