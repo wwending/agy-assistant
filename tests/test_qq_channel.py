@@ -662,3 +662,39 @@ async def test_channel_group_blocked_attempts_and_redacted_logging(settings, cap
     assert "grp-ok" in caplog.text
     assert "outsider" in caplog.text
     assert secret_group_text not in caplog.text
+
+
+async def test_channel_pairing_code_redelivery_is_deduplicated_after_pairing(settings):
+    router = create_autospec(AssistantRouter, instance=True)
+    sender = create_autospec(QQMessageSender, instance=True)
+    allowed_users: set[str] = set()
+
+    async def on_pairing_code(openid: str, raw_text: str) -> bool:
+        if raw_text.strip() == "PAIR88":
+            allowed_users.add(openid)
+            return True
+        return False
+
+    channel = QQChannel(
+        settings,
+        router,
+        sender=sender,
+        pairing_code_handler=on_pairing_code,
+        allowlist_provider=lambda: (set(allowed_users), set(), False),
+    )
+
+    frame = {"id": "pair-dup-1", "content": "PAIR88", "author": {"user_openid": "new-user"}}
+    await channel.handle_gateway_event(C2C, frame)
+    assert "new-user" in allowed_users
+    router.handle_message.assert_not_awaited()
+
+    # Gateway redelivery of the exact same pairing frame MUST be deduplicated, not routed.
+    await channel.handle_gateway_event(C2C, frame)
+    router.handle_message.assert_not_awaited()
+
+    # Subsequent distinct message from the newly paired user routes normally.
+    await channel.handle_gateway_event(
+        C2C, {"id": "msg-after-pair", "content": "hello", "author": {"user_openid": "new-user"}}
+    )
+    router.handle_message.assert_awaited_once()
+    assert router.handle_message.await_args.args[0].text == "hello"

@@ -437,8 +437,23 @@
 
   var pairingActive = !!(pairPanel && pairPanel.style.display !== "none");
   var pairingExpiresAt = pairPanel ? pairPanel.getAttribute("data-expires") || "" : "";
-  var pairingPollTimer = null;
+  var statusPollTimer = null;
+  var statusPollStopped = false;
   var countdownTimer = null;
+
+  function stopCountdown() {
+    if (countdownTimer) {
+      clearInterval(countdownTimer);
+      countdownTimer = null;
+    }
+  }
+
+  function stopStatusPoll() {
+    if (statusPollTimer) {
+      clearTimeout(statusPollTimer);
+      statusPollTimer = null;
+    }
+  }
 
   function updateCountdown() {
     if (!pairingActive || !pairingExpiresAt || !pairCountdownEl) return;
@@ -447,42 +462,62 @@
     var ss = diffSec % 60;
     pairCountdownEl.textContent = "剩余 " + mm + ":" + (ss < 10 ? "0" : "") + ss;
     if (diffSec <= 0) {
-      stopPairingPoll();
+      stopCountdown();
       pairingActive = false;
       if (pairPanel) pairPanel.style.display = "none";
       if (btnCancelPair) btnCancelPair.style.display = "none";
+      scheduleStatusPoll();
     }
   }
 
-  function stopPairingPoll() {
-    if (pairingPollTimer) {
-      clearInterval(pairingPollTimer);
-      pairingPollTimer = null;
-    }
-    if (countdownTimer) {
-      clearInterval(countdownTimer);
-      countdownTimer = null;
-    }
+  function scheduleStatusPoll() {
+    stopStatusPoll();
+    if (statusPollStopped) return;
+    var delayMs = pairingActive ? 2000 : 4000;
+    statusPollTimer = setTimeout(runStatusPoll, delayMs);
   }
 
-  function startPairingPoll() {
-    stopPairingPoll();
+  function runStatusPoll() {
+    statusPollTimer = null;
+    if (statusPollStopped) return;
+    if (document.hidden) {
+      scheduleStatusPoll();
+      return;
+    }
+    fetch("/api/settings/qq/status")
+      .then(function (r) {
+        if (r.status === 401) {
+          statusPollStopped = true;
+          stopCountdown();
+          return null;
+        }
+        return r.ok ? r.json() : null;
+      })
+      .then(function (data) {
+        if (!data) {
+          scheduleStatusPoll();
+          return;
+        }
+        updateGatewayStatusDom(data);
+        if (pairingActive && !data.pairing) {
+          stopCountdown();
+          stopStatusPoll();
+          pairingActive = false;
+          window.location.reload();
+          return;
+        }
+        scheduleStatusPoll();
+      })
+      .catch(function () {
+        scheduleStatusPoll();
+      });
+  }
+
+  function startPairingTimers() {
+    stopCountdown();
     updateCountdown();
     countdownTimer = setInterval(updateCountdown, 1000);
-    pairingPollTimer = setInterval(function () {
-      fetch("/api/settings/qq/status")
-        .then(function (r) { return r.ok ? r.json() : null; })
-        .then(function (data) {
-          if (!data) return;
-          updateGatewayStatusDom(data);
-          if (pairingActive && !data.pairing) {
-            stopPairingPoll();
-            pairingActive = false;
-            window.location.reload();
-          }
-        })
-        .catch(function () {});
-    }, 2000);
+    scheduleStatusPoll();
   }
 
   function updateGatewayStatusDom(data) {
@@ -558,7 +593,7 @@
               pairLinkRow.style.display = "none";
             }
           }
-          startPairingPoll();
+          startPairingTimers();
         })
         .catch(function () {
           btnStartPair.disabled = false;
@@ -573,17 +608,20 @@
         headers: { "X-CSRF-Token": csrfToken }
       })
         .then(function () {
-          stopPairingPoll();
+          stopCountdown();
           pairingActive = false;
           if (pairPanel) pairPanel.style.display = "none";
           btnCancelPair.style.display = "none";
+          scheduleStatusPoll();
         })
         .catch(function () {});
     });
   }
 
   if (pairingActive) {
-    startPairingPoll();
+    startPairingTimers();
+  } else {
+    scheduleStatusPoll();
   }
 })();
 </script>

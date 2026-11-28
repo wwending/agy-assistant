@@ -233,6 +233,10 @@ def test_manual_config_save_blank_secret_preservation_hot_reload_toggle_and_rese
     assert "SQLite 运行时配置" in qq_page.text
     assert "已配置（尾号 9876）" in qq_page.text
     assert "manual-secret-9876" not in qq_page.text
+    # Idle live status polling is wired with hidden-tab skip and 401 stop guard
+    assert "scheduleStatusPoll" in qq_page.text
+    assert "document.hidden" in qq_page.text
+    assert "r.status === 401" in qq_page.text
 
     # /settings overview now reflects live SQLite source & sandbox badge
     overview_after = client.get("/settings")

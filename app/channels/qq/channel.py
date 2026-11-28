@@ -215,6 +215,8 @@ class QQChannel(Channel):
                 if sender_id and self._pairing_code_handler is not None:
                     paired = await self._pairing_code_handler(sender_id, raw_text)
                     if paired:
+                        if message_id:
+                            self._is_duplicate(message_id)
                         logger.info(
                             "QQ user paired via C2C pairing code (user_openid=%s)", sender_id
                         )
