@@ -83,3 +83,19 @@ _Avoid_: Middleware, hook script, module
 **Session Key**:
 A channel-scoped canonical string identifier, such as `telegram:<id>` or `qq:c2c:<openid>`, binding a Session or Proactive Job to its exact originating destination.
 _Avoid_: Chat ID, user key, thread ID
+
+**Channel Runtime Config**:
+Persisted, hot-reloadable configuration for a Channel managed through the Web UI, overriding bootstrap defaults without restarting the host process.
+_Avoid_: Dynamic settings, env override, db config
+
+**Pairing Session**:
+A time-limited, single-use authorization window initiated by the owner to bind an external sender to a Channel's Allowlist via a one-time Pairing Code or verified onboarding scan.
+_Avoid_: Bind token, invite code, auth session
+
+**Allowlist**:
+The explicit set of external sender identities authorized to interact with the Assistant through a Channel.
+_Avoid_: Whitelist, approved users, friend list
+
+**Blocked Attempt**:
+A redacted summary of an unauthorized inbound message rejected by a Channel's Allowlist, recording sender identity and timestamps without retaining message content.
+_Avoid_: Pending user, rejected log, audit dump
