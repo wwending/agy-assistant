@@ -466,3 +466,199 @@ async def test_native_markdown_mode_and_plain_text_fallback(qq_app, settings):
         "/v2/users/person/messages",
         {"content": "你好，我是栖夏", "msg_type": 0, "msg_id": "m2", "msg_seq": 1},
     )
+
+
+async def test_channel_status_and_generate_share_url(settings):
+    settings.qq_bot_sandbox = True
+    router = create_autospec(AssistantRouter, instance=True)
+    sender = create_autospec(QQMessageSender, instance=True)
+    sender.generate_url_link.return_value = "https://qun.qq.com/qunpro/robot/qunshare?k=test"
+    channel = QQChannel(settings, router, sender=sender)
+    status = channel.status()
+    assert status.state == "stopped"
+    assert status.sandbox is True
+    url = await channel.generate_share_url(callback_data="PAIR99")
+    assert url == "https://qun.qq.com/qunpro/robot/qunshare?k=test"
+    sender.generate_url_link.assert_awaited_once_with(callback_data="PAIR99")
+
+
+async def test_channel_dynamic_allowlist_provider_for_inbound_and_proactive(settings):
+    router = create_autospec(AssistantRouter, instance=True)
+    sender = create_autospec(QQMessageSender, instance=True)
+    sender.send_proactive_c2c.return_value = True
+    sender.send_proactive_group.return_value = True
+
+    allowed_users = {"u1"}
+    allowed_groups = {"g1"}
+    allow_group = False
+
+    channel = QQChannel(
+        settings,
+        router,
+        sender=sender,
+        allowlist_provider=lambda: (set(allowed_users), set(allowed_groups), allow_group),
+    )
+
+    # Static settings has "person", but dynamic provider only allows "u1".
+    await channel.handle_gateway_event(C2C, direct_payload("hi", "m1"))
+    router.handle_message.assert_not_awaited()
+    assert not await channel.send_proactive("qq:c2c:person", "push")
+
+    allowed_users.add("person")
+    await channel.handle_gateway_event(C2C, direct_payload("hi again", "m2"))
+    router.handle_message.assert_awaited_once()
+    assert await channel.send_proactive("qq:c2c:person", "push")
+
+    assert not await channel.send_proactive("qq:group:g1", "group push")
+    allow_group = True
+    assert await channel.send_proactive("qq:group:g1", "group push")
+
+
+async def test_channel_friend_add_dispatch_and_no_router_forwarding(settings, caplog):
+    caplog.set_level("INFO")
+    router = create_autospec(AssistantRouter, instance=True)
+    calls = []
+
+    async def on_friend_add(openid: str, scene_param: str | None) -> bool:
+        calls.append((openid, scene_param))
+        return scene_param == "CODE99"
+
+    channel = QQChannel(settings, router, friend_add_handler=on_friend_add)
+    await channel.handle_gateway_event(
+        "FRIEND_ADD", {"openid": "new-user", "scene_param": "CODE99"}
+    )
+    await channel.handle_gateway_event("FRIEND_ADD", {"openid": "other-user"})
+    await channel.handle_gateway_event("FRIEND_ADD", {"openid": "  ", "scene_param": "CODE99"})
+
+    assert calls == [("new-user", "CODE99"), ("other-user", None)]
+    router.handle_message.assert_not_awaited()
+    assert "QQ user paired via FRIEND_ADD (user_openid=new-user)" in caplog.text
+    assert "other-user" not in caplog.text
+
+
+async def test_channel_c2c_pairing_code_success_and_silent_blocked_attempt(settings, caplog):
+    caplog.set_level("INFO")
+    router = create_autospec(AssistantRouter, instance=True)
+    sender = create_autospec(QQMessageSender, instance=True)
+    blocked = []
+    pairing_calls = []
+
+    async def on_pairing_code(openid: str, raw_text: str) -> bool:
+        pairing_calls.append((openid, raw_text))
+        return raw_text.strip() == "PAIR88"
+
+    channel = QQChannel(
+        settings,
+        router,
+        sender=sender,
+        pairing_code_handler=on_pairing_code,
+        blocked_attempt_handler=lambda kind, oid: blocked.append((kind, oid)),
+    )
+
+    # Matching pairing code succeeds, sends confirmation reply, skips router & blocked_attempt
+    await channel.handle_gateway_event(
+        C2C,
+        {"id": "pair-msg", "content": "  PAIR88  ", "author": {"user_openid": "stranger-1"}},
+    )
+    assert pairing_calls == [("stranger-1", "  PAIR88  ")]
+    sender.send_c2c_message.assert_awaited_once_with(
+        "stranger-1",
+        "配对成功！你现在可以直接向助手发消息了。",
+        msg_id="pair-msg",
+        msg_seq=1,
+    )
+    router.handle_message.assert_not_awaited()
+    assert blocked == []
+    assert "stranger-1" in caplog.text
+    assert "PAIR88" not in caplog.text
+
+    # Send failure on confirmation reply is swallowed gracefully
+    sender.send_c2c_message.reset_mock()
+    sender.send_c2c_message.side_effect = RuntimeError("network error")
+    await channel.handle_gateway_event(
+        C2C,
+        {"id": "pair-msg-2", "content": "PAIR88", "author": {"user_openid": "stranger-2"}},
+    )
+    assert "QQ pairing confirmation send failed (user_openid=stranger-2)" in caplog.text
+    assert blocked == []
+
+    # Non-matching message stays silent, logs redacted WARNING (no content!), records blocked attempt
+    sender.send_c2c_message.reset_mock()
+    sender.send_c2c_message.side_effect = None
+    secret_probe = "SUPER_PRIVATE_MESSAGE_BODY"
+    await channel.handle_gateway_event(
+        C2C,
+        {"id": "probe-msg", "content": secret_probe, "author": {"user_openid": "stranger-3"}},
+    )
+    assert blocked == [("c2c", "stranger-3")]
+    sender.send_c2c_message.assert_not_awaited()
+    router.handle_message.assert_not_awaited()
+    assert "stranger-3" in caplog.text
+    assert secret_probe not in caplog.text
+
+
+async def test_channel_group_blocked_attempts_and_redacted_logging(settings, caplog):
+    caplog.set_level("WARNING")
+    router = create_autospec(AssistantRouter, instance=True)
+    blocked = []
+    channel = QQChannel(
+        settings,
+        router,
+        blocked_attempt_handler=lambda kind, oid: blocked.append((kind, oid)),
+    )
+    secret_group_text = "CONFIDENTIAL_GROUP_TEXT"
+
+    # 1. Group chat disabled
+    await channel.handle_gateway_event(
+        GROUP,
+        {
+            "id": "g1",
+            "group_openid": "grp-disabled",
+            "author": {"member_openid": "person"},
+            "content": secret_group_text,
+        },
+    )
+    # 2. Group chat enabled, group not in allowlist
+    settings.qq_allow_group_chat = True
+    settings.allowed_qq_group_openids = "grp-ok"
+    await channel.handle_gateway_event(
+        GROUP,
+        {
+            "id": "g2",
+            "group_openid": "grp-unlisted",
+            "author": {"member_openid": "person"},
+            "content": secret_group_text,
+        },
+    )
+    # 3. Group in allowlist, member not in allowlist
+    await channel.handle_gateway_event(
+        GROUP,
+        {
+            "id": "g3",
+            "group_openid": "grp-ok",
+            "author": {"member_openid": "outsider"},
+            "content": secret_group_text,
+        },
+    )
+    # 4. Empty group_openid does not emit empty blocked attempt
+    await channel.handle_gateway_event(
+        GROUP,
+        {
+            "id": "g4",
+            "group_openid": "",
+            "author": {"member_openid": "person"},
+            "content": secret_group_text,
+        },
+    )
+
+    assert blocked == [
+        ("group", "grp-disabled"),
+        ("group", "grp-unlisted"),
+        ("group", "grp-ok"),
+    ]
+    router.handle_message.assert_not_awaited()
+    assert "grp-disabled" in caplog.text
+    assert "grp-unlisted" in caplog.text
+    assert "grp-ok" in caplog.text
+    assert "outsider" in caplog.text
+    assert secret_group_text not in caplog.text

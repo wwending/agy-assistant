@@ -2,7 +2,7 @@
 
 from .auth import QQAuthError, QQTokenManager
 from .channel import QQChannel
-from .gateway import QQGatewayClient, QQGatewayError
+from .gateway import QQGatewayClient, QQGatewayError, QQGatewayStatus
 from .sender import QQMessageSender, QQSendError
 
 __all__ = [
@@ -10,6 +10,7 @@ __all__ = [
     "QQChannel",
     "QQGatewayClient",
     "QQGatewayError",
+    "QQGatewayStatus",
     "QQMessageSender",
     "QQSendError",
     "QQTokenManager",
