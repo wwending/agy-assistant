@@ -80,6 +80,9 @@
       {% endif %}
 
       <div class="sidebar-footer">
+        <a class="nav-item sidebar-settings-link {% if active_nav == 'settings' %}active{% endif %}" href="/settings">
+          <span class="nav-label">设置</span>
+        </a>
         <form method="post" action="/logout" style="width:100%;">
           <button type="submit" class="logout-btn">退出登录</button>
         </form>
@@ -87,11 +90,37 @@
     </aside>
 
     <main class="main-content">
+      {% if recovery_active and active_nav != 'settings' %}
+      <div class="alert alert-info banner-row">
+        <span>已通过一次性链接登录，{{ recovery_minutes }} 分钟内可前往 <a href="/settings">设置页</a> 免旧密码重设新密码。</span>
+      </div>
+      {% endif %}
+      {% if is_default_password and active_nav != 'settings' %}
+      <div class="alert alert-warning banner-row" id="default-pw-banner">
+        <span>当前仍在使用默认弱密码，建议前往 <a href="/settings">设置页</a> 立即修改为个人密码。</span>
+        <button type="button" class="banner-close" onclick="dismissDefaultPwBanner()" aria-label="关闭提示">×</button>
+      </div>
+      {% endif %}
       {% block content %}{% endblock %}
     </main>
   </div>
 
   <script>
+    (function () {
+      try {
+        if (sessionStorage.getItem("kb_dismiss_default_pw") === "1") {
+          var banner = document.getElementById("default-pw-banner");
+          if (banner) banner.style.display = "none";
+        }
+      } catch (e) {}
+    })();
+    function dismissDefaultPwBanner() {
+      try {
+        sessionStorage.setItem("kb_dismiss_default_pw", "1");
+      } catch (e) {}
+      var banner = document.getElementById("default-pw-banner");
+      if (banner) banner.style.display = "none";
+    }
     function toggleTheme() {
       var root = document.documentElement;
       var current = root.getAttribute("data-theme");

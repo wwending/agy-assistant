@@ -8,6 +8,7 @@ import unicodedata
 from collections.abc import Awaitable, Callable, Sequence
 from typing import TYPE_CHECKING, Any, Protocol
 
+from app.backends.base import DISABLED_CHAT_MESSAGE, get_backend_name, is_backend_enabled
 from app.plugins import PluginContext, PluginManager, PluginResult
 
 from .base import (
@@ -43,6 +44,7 @@ _COMMAND_HELP = {
     "/search <query>": "搜索文章",
     "/note <content>": "给最近收录的文章添加笔记",
     "/jobs": "查看主动任务",
+    "/weblogin": "获取网页端一次性登录链接与登录码",
 }
 _CORE_COMMANDS = {usage.split()[0] for usage in _COMMAND_HELP}
 
@@ -127,6 +129,12 @@ class ArticleServiceProtocol(Protocol):
     ) -> tuple[ArticleDetail | None, Annotation | None]: ...
 
 
+class WebAuthProtocol(Protocol):
+    def create_one_time_login(
+        self, source_channel: str, ttl_seconds: int = 300
+    ) -> tuple[str, str, str]: ...
+
+
 def extract_urls(text: str) -> list[str]:
     urls = (match.rstrip(_TRAILING_PUNCT) for match in _URL.findall(text))
     return list(dict.fromkeys(url for url in urls if not url.endswith("://")))
@@ -169,6 +177,7 @@ class AssistantRouter:
         service: ArticleServiceProtocol | None = None,
         agy_runner: RunnerProtocol | None = None,
         scheduler: SchedulerProtocol | None = None,
+        web_auth: WebAuthProtocol | None = None,
         stream_edit_interval: float = 2.0,
         stream_edit_min_delta: int = 60,
     ) -> None:
@@ -178,6 +187,7 @@ class AssistantRouter:
         self.service = service
         self.agy_runner = agy_runner
         self.scheduler = scheduler
+        self.web_auth = web_auth
         self.stream_edit_interval = stream_edit_interval
         self.stream_edit_min_delta = stream_edit_min_delta
         self.plugin_context = (
@@ -304,12 +314,30 @@ class AssistantRouter:
             text = self._format_status(msg.session_key)
         elif command == "/jobs":
             text = self._format_jobs()
+        elif command == "/weblogin":
+            text = self._format_weblogin(channel, msg)
         elif command in {"/recent", "/accounts", "/search", "/note"}:
             text = self._article_command(command, arg, msg.channel)
         elif command == "/deep" and not arg:
-            text = "用法：/deep <prompt>"
+            text = (
+                DISABLED_CHAT_MESSAGE
+                if runner is not None and not is_backend_enabled(runner)
+                else "用法：/deep <prompt>"
+            )
         elif runner is None:
             text = "助手暂不可用。"
+        elif not is_backend_enabled(runner):
+            if command == "/compact":
+                result = (
+                    await runner.compact_session(msg.session_key, arg)
+                    if arg
+                    else await runner.compact_session(msg.session_key)
+                )
+                text = result.response or DISABLED_CHAT_MESSAGE
+            elif command == "/deep":
+                return await self._run_turn(channel, msg, arg, force_deep=True)
+            else:
+                text = DISABLED_CHAT_MESSAGE
         elif command == "/deep":
             return await self._run_turn(channel, msg, arg, force_deep=True)
         elif command == "/new":
@@ -345,11 +373,15 @@ class AssistantRouter:
             count = sum(account.article_count for account in accounts)
             lines.append(f"知识库：{count} 篇文章 / {len(accounts)} 个公众号")
         if self.agy_runner is not None:
-            session = self.agy_runner.get_session(session_key)
-            lines.append(
-                f"当前模型：{session.active_model} | {session.turn_count} 轮 "
-                f"| 上轮输入 {session.last_input_tokens} tokens"
-            )
+            backend_name = get_backend_name(self.agy_runner, default="agy")
+            if is_backend_enabled(self.agy_runner):
+                session = self.agy_runner.get_session(session_key)
+                lines.append(
+                    f"AI 后端：{backend_name} | 当前模型：{session.active_model} "
+                    f"| {session.turn_count} 轮 | 上轮输入 {session.last_input_tokens} tokens"
+                )
+            else:
+                lines.append(f"AI 后端：{backend_name}（纯知识库模式）")
         if self.scheduler is not None:
             jobs = self.scheduler.list_jobs()
             lines.append(f"主动任务：{sum(job.enabled for job in jobs)}/{len(jobs)} 项启用")
@@ -367,6 +399,34 @@ class AssistantRouter:
             state = "启用" if job.enabled else "停用"
             lines.append(f"• {job.name} · {state} · {job.schedule_expr} · {target or '未指定目标'}")
         return "\n".join(lines) or "暂无主动任务。"
+
+    def _format_weblogin(self, channel: Channel, msg: InboundMessage) -> str:
+        if self.web_auth is None:
+            return "网页登录服务暂不可用。"
+        token, code, _expires_at = self.web_auth.create_one_time_login(msg.channel, ttl_seconds=300)
+        login_url = f"{self.settings.normalized_base_url}/login/one-time?token={token}"
+        caps = channel.capabilities
+        allow_urls = bool(caps.allows_plain_urls)
+        if channel.name == "qq":
+            allow_urls = allow_urls and bool(self.settings.qq_allow_outbound_urls)
+
+        lines = ["🔐 网页知识库一次性登录（5 分钟内有效，仅限单次使用）"]
+        if allow_urls:
+            if caps.supports_markdown and (
+                channel.name != "qq" or bool(self.settings.qq_enable_markdown)
+            ):
+                lines.append(f"登录链接：[点此确认登录知识库]({login_url})")
+            else:
+                lines.append(f"登录链接：{login_url}")
+            lines.append(f"备用登录码：{code}")
+            lines.append("也可在登录页点击「忘记密码？使用一次性登录码」输入上方登录码。")
+        else:
+            lines.append(f"一次性登录码：{code}")
+            lines.append(
+                "请打开知识库 /login 页面，点击「忘记密码？使用一次性登录码」并输入上方登录码。"
+            )
+        lines.append("登录后 10 分钟内，可前往 /settings 页面免旧密码直接重设网页密码。")
+        return "\n".join(lines)
 
     def _article_command(self, command: str, arg: str, channel_name: str) -> str:
         if self.service is None:
@@ -402,6 +462,14 @@ class AssistantRouter:
         runner = self.agy_runner
         if runner is None:
             return []
+        if not is_backend_enabled(runner):
+            result = await runner.run_turn(msg.session_key, text, force_deep=force_deep)
+            return await self.send_reply(
+                channel,
+                msg.session_key,
+                result.response or DISABLED_CHAT_MESSAGE,
+                reply_to_message_id=msg.message_id,
+            )
         prompt = sanitize_assistant_prompt(text)
         if msg.attachments:
             attachments = "\n".join(

@@ -218,7 +218,7 @@ def test_workspace_template_limits_json_schemas_and_line_endings() -> None:
     mcp_template_path = WORKSPACE_TEMPLATE / ".agents" / "mcp_config.json.template"
     morning_skill_path = WORKSPACE_TEMPLATE / ".agents" / "skills" / "morning-brief" / "SKILL.md"
     memory_skill_path = WORKSPACE_TEMPLATE / ".agents" / "skills" / "memory-distill" / "SKILL.md"
-    setup_script_path = REPO_ROOT / "deploy" / "setup_assistant_host.sh"
+    entrypoint_script_path = REPO_ROOT / "deploy" / "docker-entrypoint.sh"
 
     # 1. GEMINI.md + MEMORY.md combined UTF-8 byte size well under AGY's 24,000-byte limit
     gemini_bytes = gemini_path.read_bytes()
@@ -286,7 +286,7 @@ def test_workspace_template_limits_json_schemas_and_line_endings() -> None:
         assert f"name: {expected_name}" in text
 
     # 6. Linux executable scripts MUST use pure LF line endings (no CRLF)
-    for script_path in (SESSION_START_HOOK, PRE_TOOL_GUARD_HOOK, setup_script_path):
+    for script_path in (SESSION_START_HOOK, PRE_TOOL_GUARD_HOOK, entrypoint_script_path):
         assert b"\r\n" not in script_path.read_bytes(), (
             f"{script_path.name} contains CRLF line endings"
         )

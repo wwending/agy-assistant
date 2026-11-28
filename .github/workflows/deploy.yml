@@ -95,8 +95,8 @@ jobs:
           echo "[DRY-RUN] Pre-deploy verification passed. No Environment deployment or remote change was triggered."
           echo "[DRY-RUN] Planned remote steps when live deploy is enabled:"
           echo "  1. Sync repository at ${VERIFIED_SHA} into DEPLOY_APP_DIR"
-          echo "  2. Update virtualenv dependencies (.venv/bin/pip install -e .)"
-          echo "  3. Restart systemd unit (wechat-article-kb.service) and run health check"
+          echo "  2. Build/pull and recreate Docker Compose stack (docker compose build && docker compose up -d)"
+          echo "  3. Verify container health check (http://127.0.0.1:8765/health)"
 
   deploy:
     name: Deploy (${{ inputs.environment || 'production' }})
@@ -137,4 +137,4 @@ jobs:
             exit 0
           fi
 
-          echo "::notice::CD skeleton guard passed for '${TARGET_ENV}' at ${VERIFIED_SHA}. Wire your self-hosted SSH/systemd deploy command in this step once host provisioning is ready."
+          echo "::notice::CD skeleton guard passed for '${TARGET_ENV}' at ${VERIFIED_SHA}. Wire your self-hosted SSH Docker Compose deploy command (e.g., docker compose build && docker compose up -d) in this step once host provisioning is ready."

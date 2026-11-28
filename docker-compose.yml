@@ -1,0 +1,44 @@
+# Primary Docker Compose deployment (Pure Knowledge Base by default; AI_BACKEND=auto).
+# - Quick start:         docker compose up -d
+# - With Caddy HTTPS:    docker compose --profile caddy up -d
+# - With host agy CLI:   docker compose -f docker-compose.yml -f docker-compose.agy.yml up -d
+
+services:
+  app:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      DATA_DIR: /app/data
+      HOST: 0.0.0.0
+      PORT: "8765"
+    ports:
+      - "127.0.0.1:${PORT:-8765}:8765"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - ./data:/app/data
+      - ./plugins:/app/plugins
+      - ./private_overlay:/app/private_overlay:ro
+
+  caddy:
+    image: caddy:2-alpine
+    profiles:
+      - caddy
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      PUBLIC_DOMAIN: ${PUBLIC_DOMAIN:-kb.example.com}
+    volumes:
+      - ./deploy/Caddyfile.docker:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - app
+
+volumes:
+  caddy_data:
+  caddy_config:

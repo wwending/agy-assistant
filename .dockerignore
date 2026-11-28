@@ -1,0 +1,40 @@
+# Version control & editor metadata
+.git
+.gitignore
+.vscode
+.idea
+.DS_Store
+Thumbs.db
+
+# Virtual environments & Python build/cache artifacts
+.venv
+venv
+env
+__pycache__
+*.py[cod]
+*$py.class
+*.egg-info
+dist
+build
+.pytest_cache
+.mypy_cache
+.ruff_cache
+.coverage
+htmlcov
+
+# Tests & local runtime data
+tests/
+data/
+private_overlay/
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.db
+*.log
+*filehelper*.json
+*articles_export*.json
+
+# Environment secrets (keep .env.example available if needed)
+.env
+.env.*
+!.env.example

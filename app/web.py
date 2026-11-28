@@ -3,9 +3,11 @@ from __future__ import annotations
 import hmac
 import json
 import logging
+import math
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlencode
@@ -21,11 +23,13 @@ from pydantic import BaseModel, Field
 from app.config import Settings
 from app.mcp_server import verify_mcp_bearer_token
 from app.service import ArticleService
+from app.web_auth import MIN_PASSWORD_LENGTH, WebAuthStore
 
 logger = logging.getLogger(__name__)
 
 SESSION_COOKIE_NAME = "kb_session"
 SESSION_MAX_AGE_SECONDS = 60 * 60 * 24 * 30  # 30 days
+RECOVERY_WINDOW_SECONDS = 60 * 10  # 10 minutes
 TEMPLATES_DIR = Path(__file__).resolve().parent / "templates"
 
 _SCRIPT_TAG_RE = re.compile(r"<\s*script\b[^>]*>.*?<\s*/\s*script\s*>", re.IGNORECASE | re.DOTALL)
@@ -62,21 +66,84 @@ def _make_serializer(settings: Settings) -> URLSafeTimedSerializer:
     return URLSafeTimedSerializer(settings.session_secret, salt="wechat-kb-session")
 
 
-def _create_session_token(settings: Settings) -> str:
+def _create_session_token(
+    settings: Settings,
+    *,
+    session_version: int = 1,
+    recovery_until: int | None = None,
+) -> str:
     serializer = _make_serializer(settings)
-    return serializer.dumps({"auth": True, "v": 1})
+    payload: dict[str, Any] = {"auth": True, "v": 2, "sv": int(session_version)}
+    if recovery_until is not None:
+        payload["recovery_until"] = int(recovery_until)
+    return serializer.dumps(payload)
 
 
-def _is_authenticated_session(request: Request, settings: Settings) -> bool:
+def _read_session_payload(
+    request: Request,
+    settings: Settings,
+    web_auth: WebAuthStore,
+) -> dict[str, Any] | None:
     token = request.cookies.get(SESSION_COOKIE_NAME)
     if not token:
-        return False
+        return None
     serializer = _make_serializer(settings)
     try:
         data = serializer.loads(token, max_age=SESSION_MAX_AGE_SECONDS)
     except (BadSignature, SignatureExpired):
+        return None
+    if not isinstance(data, dict) or data.get("auth") is not True:
+        return None
+    if data.get("sv") != web_auth.get_session_version():
+        return None
+    return data
+
+
+def _is_authenticated_session(
+    request: Request,
+    settings: Settings,
+    web_auth: WebAuthStore,
+) -> bool:
+    return _read_session_payload(request, settings, web_auth) is not None
+
+
+def _is_recovery_active(payload: dict[str, Any] | None) -> bool:
+    if not payload:
         return False
-    return isinstance(data, dict) and data.get("auth") is True
+    recovery_until = payload.get("recovery_until")
+    if isinstance(recovery_until, bool) or not isinstance(recovery_until, (int, float)):
+        return False
+    return int(recovery_until) > int(time.time())
+
+
+def _recovery_minutes_remaining(payload: dict[str, Any] | None) -> int:
+    if not _is_recovery_active(payload) or payload is None:
+        return 0
+    remaining = int(payload["recovery_until"]) - int(time.time())
+    return max(1, math.ceil(remaining / 60))
+
+
+def _set_session_cookie(
+    response: Response,
+    request: Request,
+    settings: Settings,
+    *,
+    session_version: int,
+    recovery_until: int | None = None,
+) -> None:
+    response.set_cookie(
+        key=SESSION_COOKIE_NAME,
+        value=_create_session_token(
+            settings,
+            session_version=session_version,
+            recovery_until=recovery_until,
+        ),
+        max_age=SESSION_MAX_AGE_SECONDS,
+        httponly=True,
+        samesite="lax",
+        secure=_is_https_request(request),
+        path="/",
+    )
 
 
 def _is_https_request(request: Request) -> bool:
@@ -122,13 +189,20 @@ def _format_timestamp(ts: str | None) -> str:
     return cleaned[:16]
 
 
-def create_web_router(settings: Settings, service: ArticleService) -> APIRouter:
+def create_web_router(
+    settings: Settings,
+    service: ArticleService,
+    web_auth: WebAuthStore | None = None,
+) -> APIRouter:
     router = APIRouter()
     storage = service.storage
+    auth_store = web_auth if web_auth is not None else WebAuthStore(settings)
+    if web_auth is None:
+        auth_store.init_db()
     templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
     templates.env.filters["short_time"] = _format_timestamp
 
-    def _sidebar_context() -> dict[str, Any]:
+    def _sidebar_context(session_payload: dict[str, Any] | None = None) -> dict[str, Any]:
         accounts = storage.list_official_accounts()
         tags = storage.list_all_tags()
         unenriched = storage.list_unenriched(limit=500)
@@ -138,6 +212,43 @@ def create_web_router(settings: Settings, service: ArticleService) -> APIRouter:
             "sidebar_tags": tags,
             "total_articles": total_articles,
             "unenriched_count": len(unenriched),
+            "is_default_password": auth_store.is_using_default_password(),
+            "recovery_active": _is_recovery_active(session_payload),
+            "recovery_minutes": _recovery_minutes_remaining(session_payload),
+        }
+
+    def _settings_context(
+        request: Request,
+        session_payload: dict[str, Any] | None,
+        *,
+        notice_text: str | None = None,
+        password_error: str | None = None,
+    ) -> dict[str, Any]:
+        sidebar = _sidebar_context(session_payload)
+        ai_backend = (
+            getattr(request.app.state, "ai_backend_name", None)
+            or getattr(settings, "ai_backend", None)
+            or "agy"
+        )
+        telegram_enabled = bool((settings.telegram_bot_token or "").strip())
+        qq_enabled = settings.qq_bot_configured
+        enabled_channels: list[str] = []
+        if telegram_enabled:
+            enabled_channels.append("Telegram")
+        if qq_enabled:
+            enabled_channels.append("QQ")
+        return {
+            **sidebar,
+            "active_nav": "settings",
+            "notice_text": notice_text,
+            "password_error": password_error,
+            "min_password_length": MIN_PASSWORD_LENGTH,
+            "has_custom_password": auth_store.has_custom_password(),
+            "ai_backend_name": str(ai_backend),
+            "telegram_enabled": telegram_enabled,
+            "qq_enabled": qq_enabled,
+            "enabled_channels": enabled_channels,
+            "accounts_count": len(sidebar["sidebar_accounts"]),
         }
 
     @router.get("/health")
@@ -146,13 +257,16 @@ def create_web_router(settings: Settings, service: ArticleService) -> APIRouter:
 
     @router.get("/login", response_class=HTMLResponse)
     async def login_page(request: Request, next: str | None = None) -> Response:
-        if _is_authenticated_session(request, settings):
+        if _is_authenticated_session(request, settings, auth_store):
             return RedirectResponse(url=_safe_next_url(next), status_code=303)
         return templates.TemplateResponse(
             request=request,
             name="login.html",
             context={
                 "error": None,
+                "code_error": None,
+                "show_code_panel": False,
+                "password_configured": auth_store.is_password_login_configured(),
                 "next_url": _safe_next_url(next),
             },
         )
@@ -160,28 +274,110 @@ def create_web_router(settings: Settings, service: ArticleService) -> APIRouter:
     @router.post("/login", response_class=HTMLResponse)
     async def login_submit(
         request: Request,
-        password: str = Form(...),
+        password: str = Form(""),
         next: str = Form("/"),
     ) -> Response:
-        expected = settings.web_password or ""
-        if expected and hmac.compare_digest(password, expected):
+        if auth_store.verify_password(password):
             resp = RedirectResponse(url=_safe_next_url(next), status_code=303)
-            resp.set_cookie(
-                key=SESSION_COOKIE_NAME,
-                value=_create_session_token(settings),
-                max_age=SESSION_MAX_AGE_SECONDS,
-                httponly=True,
-                samesite="lax",
-                secure=_is_https_request(request),
-                path="/",
+            _set_session_cookie(
+                resp,
+                request,
+                settings,
+                session_version=auth_store.get_session_version(),
+            )
+            return resp
+        if not auth_store.is_password_login_configured():
+            error_msg = (
+                "当前未配置网页密码，请先通过 Telegram / QQ 发送 /weblogin 获取一次性登录方式，"
+                "或使用命令行工具设置密码。"
+            )
+        else:
+            error_msg = "密码不正确，请重试。"
+        return templates.TemplateResponse(
+            request=request,
+            name="login.html",
+            context={
+                "error": error_msg,
+                "code_error": None,
+                "show_code_panel": False,
+                "password_configured": auth_store.is_password_login_configured(),
+                "next_url": _safe_next_url(next),
+            },
+            status_code=401,
+        )
+
+    @router.post("/login/code", response_class=HTMLResponse)
+    async def login_code_submit(
+        request: Request,
+        code: str = Form(""),
+        next: str = Form("/"),
+    ) -> Response:
+        if auth_store.consume_one_time_token(code):
+            resp = RedirectResponse(url=_safe_next_url(next), status_code=303)
+            _set_session_cookie(
+                resp,
+                request,
+                settings,
+                session_version=auth_store.get_session_version(),
+                recovery_until=int(time.time()) + RECOVERY_WINDOW_SECONDS,
             )
             return resp
         return templates.TemplateResponse(
             request=request,
             name="login.html",
             context={
-                "error": "密码不正确，请重试。",
+                "error": None,
+                "code_error": "一次性登录码无效、已被使用或已过期，请在 Telegram / QQ 重新发送 /weblogin 获取。",
+                "show_code_panel": True,
+                "password_configured": auth_store.is_password_login_configured(),
                 "next_url": _safe_next_url(next),
+            },
+            status_code=401,
+        )
+
+    @router.get("/login/one-time", response_class=HTMLResponse)
+    async def one_time_login_page(
+        request: Request,
+        token: str = Query(default=""),
+    ) -> Response:
+        cleaned_token = token.strip()
+        valid = auth_store.peek_one_time_token(cleaned_token)
+        return templates.TemplateResponse(
+            request=request,
+            name="one_time_login.html",
+            context={
+                "valid": valid,
+                "token": cleaned_token if valid else "",
+                "error": (
+                    None
+                    if valid
+                    else "该一次性登录链接无效、已被使用或已过期。请在 Telegram / QQ 重新发送 /weblogin 获取新链接。"
+                ),
+            },
+        )
+
+    @router.post("/login/one-time", response_class=HTMLResponse)
+    async def one_time_login_confirm(
+        request: Request,
+        token: str = Form(""),
+    ) -> Response:
+        if auth_store.consume_one_time_token(token):
+            resp = RedirectResponse(url="/", status_code=303)
+            _set_session_cookie(
+                resp,
+                request,
+                settings,
+                session_version=auth_store.get_session_version(),
+                recovery_until=int(time.time()) + RECOVERY_WINDOW_SECONDS,
+            )
+            return resp
+        return templates.TemplateResponse(
+            request=request,
+            name="one_time_login.html",
+            context={
+                "valid": False,
+                "token": "",
+                "error": "该一次性登录链接无效、已被使用或已过期。请在 Telegram / QQ 重新发送 /weblogin 获取新链接。",
             },
             status_code=401,
         )
@@ -192,10 +388,111 @@ def create_web_router(settings: Settings, service: ArticleService) -> APIRouter:
         resp.delete_cookie(key=SESSION_COOKIE_NAME, path="/")
         return resp
 
+    @router.get("/settings", response_class=HTMLResponse)
+    async def settings_page(
+        request: Request,
+        notice: str | None = Query(default=None),
+    ) -> Response:
+        payload = _read_session_payload(request, settings, auth_store)
+        if payload is None:
+            return _login_redirect(request)
+
+        notice_text = None
+        if notice == "password_updated":
+            notice_text = (
+                "网页登录密码已更新并持久化保存，所有其他浏览器设备已自动退出"
+                "（不影响 Telegram / QQ 机器人和 MCP 访问）。"
+            )
+        elif notice == "sessions_revoked":
+            notice_text = "已退出所有其他浏览器设备（不影响 Telegram / QQ 机器人和 MCP 访问）。"
+
+        return templates.TemplateResponse(
+            request=request,
+            name="settings.html",
+            context=_settings_context(request, payload, notice_text=notice_text),
+        )
+
+    @router.post("/settings/password", response_class=HTMLResponse)
+    async def settings_update_password(
+        request: Request,
+        current_password: str = Form(""),
+        new_password: str = Form(""),
+        confirm_password: str = Form(""),
+    ) -> Response:
+        payload = _read_session_payload(request, settings, auth_store)
+        if payload is None:
+            return _login_redirect(request)
+
+        recovery_active = _is_recovery_active(payload)
+        if not recovery_active and not auth_store.verify_password(current_password):
+            return templates.TemplateResponse(
+                request=request,
+                name="settings.html",
+                context=_settings_context(
+                    request,
+                    payload,
+                    password_error="当前密码不正确，请重试。若忘记密码，可在 Telegram / QQ 发送 /weblogin。",
+                ),
+                status_code=400,
+            )
+
+        if len(new_password) < MIN_PASSWORD_LENGTH or not new_password.strip():
+            return templates.TemplateResponse(
+                request=request,
+                name="settings.html",
+                context=_settings_context(
+                    request,
+                    payload,
+                    password_error=f"新密码长度至少为 {MIN_PASSWORD_LENGTH} 位，且不能为空白字符。",
+                ),
+                status_code=400,
+            )
+
+        if not hmac.compare_digest(new_password, confirm_password):
+            return templates.TemplateResponse(
+                request=request,
+                name="settings.html",
+                context=_settings_context(
+                    request,
+                    payload,
+                    password_error="两次输入的新密码不一致，请重新核对。",
+                ),
+                status_code=400,
+            )
+
+        new_version = auth_store.set_password(new_password)
+        resp = RedirectResponse(url="/settings?notice=password_updated", status_code=303)
+        _set_session_cookie(
+            resp,
+            request,
+            settings,
+            session_version=new_version,
+            recovery_until=None,
+        )
+        return resp
+
+    @router.post("/settings/logout-others")
+    async def settings_logout_others(request: Request) -> Response:
+        payload = _read_session_payload(request, settings, auth_store)
+        if payload is None:
+            return _login_redirect(request)
+
+        new_version = auth_store.revoke_all_sessions()
+        recovery_until = int(payload["recovery_until"]) if _is_recovery_active(payload) else None
+        resp = RedirectResponse(url="/settings?notice=sessions_revoked", status_code=303)
+        _set_session_cookie(
+            resp,
+            request,
+            settings,
+            session_version=new_version,
+            recovery_until=recovery_until,
+        )
+        return resp
+
     @router.post("/api/capture")
     async def api_capture(request: Request, body: CaptureAPIRequest) -> JSONResponse:
         is_bearer = verify_mcp_bearer_token(request, settings)
-        is_session = _is_authenticated_session(request, settings)
+        is_session = _is_authenticated_session(request, settings, auth_store)
         if not (is_bearer or is_session):
             return JSONResponse({"error": "unauthorized"}, status_code=401)
 
@@ -248,7 +545,7 @@ def create_web_router(settings: Settings, service: ArticleService) -> APIRouter:
     @router.post("/api/import")
     async def api_batch_import(request: Request, body: BatchImportRequest) -> JSONResponse:
         is_bearer = verify_mcp_bearer_token(request, settings)
-        is_session = _is_authenticated_session(request, settings)
+        is_session = _is_authenticated_session(request, settings, auth_store)
         if not (is_bearer or is_session):
             return JSONResponse({"error": "unauthorized"}, status_code=401)
 
@@ -315,7 +612,7 @@ def create_web_router(settings: Settings, service: ArticleService) -> APIRouter:
     @router.get("/api/import/status")
     async def api_batch_import_status(request: Request) -> JSONResponse:
         is_bearer = verify_mcp_bearer_token(request, settings)
-        is_session = _is_authenticated_session(request, settings)
+        is_session = _is_authenticated_session(request, settings, auth_store)
         if not (is_bearer or is_session):
             return JSONResponse({"error": "unauthorized"}, status_code=401)
 
@@ -334,7 +631,7 @@ def create_web_router(settings: Settings, service: ArticleService) -> APIRouter:
         url: str = Form(...),
         note: str = Form(""),
     ) -> Response:
-        if not _is_authenticated_session(request, settings):
+        if not _is_authenticated_session(request, settings, auth_store):
             return _login_redirect(request)
 
         cleaned_url = url.strip()
@@ -373,7 +670,8 @@ def create_web_router(settings: Settings, service: ArticleService) -> APIRouter:
         sort: str = Query(default="recent"),
         error: str | None = Query(default=None),
     ) -> Response:
-        if not _is_authenticated_session(request, settings):
+        payload = _read_session_payload(request, settings, auth_store)
+        if payload is None:
             return _login_redirect(request)
 
         clean_q = q.strip() if q and q.strip() else None
@@ -394,7 +692,7 @@ def create_web_router(settings: Settings, service: ArticleService) -> APIRouter:
         )
 
         context = {
-            **_sidebar_context(),
+            **_sidebar_context(payload),
             "articles": articles,
             "query": clean_q or "",
             "active_account": clean_account,
@@ -417,10 +715,11 @@ def create_web_router(settings: Settings, service: ArticleService) -> APIRouter:
 
     @router.get("/accounts", response_class=HTMLResponse)
     async def accounts_page(request: Request) -> Response:
-        if not _is_authenticated_session(request, settings):
+        payload = _read_session_payload(request, settings, auth_store)
+        if payload is None:
             return _login_redirect(request)
 
-        sidebar = _sidebar_context()
+        sidebar = _sidebar_context(payload)
         return templates.TemplateResponse(
             request=request,
             name="accounts.html",
@@ -437,7 +736,8 @@ def create_web_router(settings: Settings, service: ArticleService) -> APIRouter:
         article_id: str,
         notice: str | None = Query(default=None),
     ) -> Response:
-        if not _is_authenticated_session(request, settings):
+        payload = _read_session_payload(request, settings, auth_store)
+        if payload is None:
             return _login_redirect(request)
 
         article = storage.get_article(article_id)
@@ -447,13 +747,13 @@ def create_web_router(settings: Settings, service: ArticleService) -> APIRouter:
         article_html = _render_markdown(article.markdown_content)
         notice_text = None
         if notice == "reenrich_queued":
-            notice_text = "已加入 Codex 重新整理队列，稍后刷新页面查看更新结果。"
+            notice_text = "已加入重新整理队列，稍后刷新页面查看更新结果。"
 
         return templates.TemplateResponse(
             request=request,
             name="article.html",
             context={
-                **_sidebar_context(),
+                **_sidebar_context(payload),
                 "article": article,
                 "article_html": article_html,
                 "notice_text": notice_text,
@@ -467,7 +767,7 @@ def create_web_router(settings: Settings, service: ArticleService) -> APIRouter:
         article_id: str,
         content: str = Form(...),
     ) -> Response:
-        if not _is_authenticated_session(request, settings):
+        if not _is_authenticated_session(request, settings, auth_store):
             return _login_redirect(request)
 
         article = storage.get_article(article_id)
@@ -487,7 +787,7 @@ def create_web_router(settings: Settings, service: ArticleService) -> APIRouter:
         request: Request,
         article_id: str,
     ) -> Response:
-        if not _is_authenticated_session(request, settings):
+        if not _is_authenticated_session(request, settings, auth_store):
             return _login_redirect(request)
 
         article = storage.get_article(article_id)
@@ -505,7 +805,7 @@ def create_web_router(settings: Settings, service: ArticleService) -> APIRouter:
         request: Request,
         article_id: str,
     ) -> Response:
-        if not _is_authenticated_session(request, settings):
+        if not _is_authenticated_session(request, settings, auth_store):
             return _login_redirect(request)
 
         storage.delete_article(article_id)
@@ -517,7 +817,7 @@ def create_web_router(settings: Settings, service: ArticleService) -> APIRouter:
         article_id: str,
         filename: str,
     ) -> Response:
-        if not _is_authenticated_session(request, settings):
+        if not _is_authenticated_session(request, settings, auth_store):
             return _login_redirect(request)
 
         if (
