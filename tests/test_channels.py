@@ -646,6 +646,17 @@ async def test_stream_without_editable_preview_id_sends_final_reply():
             "preview='QQ_LEGACY_MODEL_OUTPUT_FIRST\nQQ_LEGACY_MODEL_OUTPUT_SECOND'",
             "整理结果格式无效",
         ),
+        (
+            "整理结果格式无效（Empty response; AGY status: SUCCESS; signals: "
+            'Print mode: soft-denying tool confirmation "ReadFile", CancelCascadeInvocation requested）',
+            "整理结果格式无效",
+        ),
+        (
+            "AGY CLI returned failure status=CANCELLED: stdout: QQ_LEGACY_MODEL_OUTPUT "
+            '(stderr: Print mode: soft-denying tool confirmation "ReadFile", '
+            "CancelCascadeInvocation requested, noise: private-stderr); preview=hidden",
+            "自动整理失败",
+        ),
     ],
 )
 async def test_router_on_enriched_ignores_untracked_and_reports_failure(service, error, expected):
@@ -685,4 +696,12 @@ async def test_router_on_enriched_ignores_untracked_and_reports_failure(service,
     assert expected in channel.sent[1].text
     assert "Extra data" not in channel.sent[1].text
     assert "QQ_LEGACY_MODEL_OUTPUT" not in channel.sent[1].text
-    assert "preview=" not in channel.sent[1].text
+    for diagnostic in (
+        "ReadFile",
+        "CancelCascadeInvocation",
+        "noise:",
+        "stderr:",
+        "stdout:",
+        "preview=",
+    ):
+        assert diagnostic not in channel.sent[1].text

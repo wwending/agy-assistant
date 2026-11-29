@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import sqlite3
 from contextlib import closing
+from html import unescape
 from pathlib import Path
 
 import pytest
@@ -271,7 +272,15 @@ def test_app_lifespan_starts_and_stops_cleanly(tmp_path: Path) -> None:
             "整理结果格式无效（Outer JSON: Expecting value at line 1 column 1, char 0）",
             "",
         ),
-        ("AGY CLI failed (exit 1): LEGACY_MODEL_OUTPUT", "自动整理失败", ""),
+        ("AGY CLI failed (exit 1): LEGACY_MODEL_OUTPUT", "自动整理失败（AGY exit code: 1）", ""),
+        (
+            "AGY CLI JSON envelope contained an empty 'response' (status=SUCCESS, stderr: "
+            'Print mode: soft-denying tool confirmation "ReadFile", CancelCascadeInvocation requested, '
+            "noise: LEGACY_MODEL_OUTPUT).; preview=hidden",
+            "整理结果格式无效（Empty response; AGY status: SUCCESS; signals: "
+            'Print mode: soft-denying tool confirmation "ReadFile", CancelCascadeInvocation requested）',
+            "",
+        ),
         ("codex cli timed out", "自动整理超时", ""),
     ],
 )
@@ -298,9 +307,9 @@ def test_web_article_and_capture_expose_only_safe_enrichment_error(
     assert detail.status_code == 200
     if prior_summary:
         assert prior_summary in detail.text
-        assert f"上次重新整理失败：{expected}" in detail.text
+        assert f"上次重新整理失败：{expected}" in unescape(detail.text)
     else:
-        assert f"上次整理失败：{expected}" in detail.text
+        assert f"上次整理失败：{expected}" in unescape(detail.text)
     assert "LEGACY_MODEL_OUTPUT" not in detail.text
     assert "preview=" not in detail.text
 

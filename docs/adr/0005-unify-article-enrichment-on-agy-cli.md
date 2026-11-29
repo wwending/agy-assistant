@@ -14,5 +14,8 @@ The user cancelled their Codex subscription and wants both the Personal Assistan
 
 ## Consequences
 
-- `app/enricher.py` sends the prompt via stdin and invokes `agy --json-schema ... --output-format json --disable-slash-commands --model gemini-3.8-flash-medium --print-timeout <timeout>s` (with `AGY_CLI_DISABLE_AUTO_UPDATE=true` and `HTTP_PROXY`/`HTTPS_PROXY=http://127.0.0.1:7890`, `NO_PROXY=localhost,127.0.0.1,::1`).
+- `app/enricher.py` invokes `agy --json-schema ... --output-format json --disable-slash-commands --model gemini-3.8-flash-medium --print-timeout <timeout>s` and appends `--settings <settings.json>` when a session settings path is supplied (with `AGY_CLI_DISABLE_AUTO_UPDATE=true` and `HTTP_PROXY`/`HTTPS_PROXY=http://127.0.0.1:7890`, `NO_PROXY=localhost,127.0.0.1,::1`).
+- The prompt supplies the full Article Markdown over stdin and forbids tools, MCP, shell commands, and reads of local files, `schema.json`, or `/media/...` links.
+- Session-only `--settings` denies commands, URL access, and MCP, blocks reads and writes under `/root/`, `/etc/`, `/app/`, `/home/`, and `/proc/`, and blocks writes to `.agents/`, `settings.json`, and `schema.json`. The `PreToolUse` hook resolves file paths and enforces the session allowlist of read-only access to `schema.json` and read/write access to `work/`.
+- On POSIX, the temporary session root is `0o755` and `work/` is `0o700`. When dropping privileges, the session root stays owned by `root` and only `work/` is assigned to `assistant`.
 - Both interactive Assistant turns and Article Enrichment run under the same `assistant` user's `agy` auth state, serialized cleanly so VPS memory stays well within 3.8 GiB.

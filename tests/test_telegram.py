@@ -287,6 +287,11 @@ async def test_telegram_enrichment_card_uses_safe_concise_reason(tmp_path: Path)
             "preview=<TELEGRAM_LEGACY_MODEL_OUTPUT>",
             "AGY CLI 'response' field is not valid JSON: Extra data: line 31 column 1 (char 1222); "
             "preview='TELEGRAM_LEGACY_MODEL_OUTPUT_FIRST\nTELEGRAM_LEGACY_MODEL_OUTPUT_SECOND'",
+            "整理结果格式无效（Empty response; AGY status: SUCCESS; signals: "
+            'Print mode: soft-denying tool confirmation "ReadFile", CancelCascadeInvocation requested）',
+            "AGY CLI JSON envelope contained an empty 'response' (status=SUCCESS, stderr: "
+            'Print mode: soft-denying tool confirmation "ReadFile", CancelCascadeInvocation requested, '
+            "noise: TELEGRAM_LEGACY_MODEL_OUTPUT).; preview=stdout: hidden",
         )
         for error in errors:
             with closing(sqlite3.connect(storage.db_path)) as conn, conn:
@@ -301,7 +306,15 @@ async def test_telegram_enrichment_card_uses_safe_concise_reason(tmp_path: Path)
             assert "整理结果格式无效" in card
             assert "Extra data" not in card
             assert "TELEGRAM_LEGACY_MODEL_OUTPUT" not in card
-            assert "preview=" not in card
+            for diagnostic in (
+                "ReadFile",
+                "CancelCascadeInvocation",
+                "noise:",
+                "stderr:",
+                "stdout:",
+                "preview=",
+            ):
+                assert diagnostic not in card
     finally:
         await bot._client.aclose()  # type: ignore[union-attr]
 
