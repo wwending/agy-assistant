@@ -9,6 +9,7 @@ target the same repository from every checkout.
 - List tickets with `gh issue list`, using state and label filters.
 - Publish specs and tickets as GitHub issues. Use
   `gh issue create --title "<title>" --body-file <file>` for multiline bodies.
+  Issue 的标题摘要、正文和小节标题使用简体中文，命令、代码标识符和原始报错保留原文。
 - Apply triage labels using the mapping in `docs/agents/triage-labels.md`.
   Record the reason when closing an issue after triage.
 
