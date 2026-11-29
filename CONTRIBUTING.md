@@ -19,6 +19,7 @@ We follow **GitHub Flow** with an **Issue-first** rule:
      - `feat/issue-2-multi-channel-core`
      - `fix/issue-14-token-refresh-race`
 3. **Open a Draft PR.** Keep each PR focused on one Issue where practical. Push the task branch, open or update the Draft PR, and link the Issue in the description using `Refs #<number>`. Follow CI for the latest pushed commit.
+   - Issue 和 PR 的标题摘要、正文和小节标题使用简体中文。保留 Conventional Commits 前缀和 `Refs #<number>`。
 4. **CI, review, and acceptance.** Every PR targeting `main` must pass the checks in `.github/workflows/ci.yml` before merging. The owner decides when to merge and closes the Issue after acceptance.
 
 ---
@@ -42,8 +43,10 @@ Architectural clarity is a first-class requirement of this repository:
 Use [Conventional Commits](https://www.conventionalcommits.org/) for commit messages and PR titles:
 
 ```text
-<type>(<optional-scope>): <imperative lowercase summary>
+<type>(<optional-scope>): <summary>
 ```
+
+提交信息的英文摘要使用小写祈使句。PR 标题使用同样的前缀，摘要使用简体中文，例如 `docs(workflow): 统一 Issue 和 PR 的撰写语言`。
 
 Allowed types:
 

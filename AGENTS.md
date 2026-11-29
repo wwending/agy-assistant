@@ -8,6 +8,10 @@ Apply these steps to every repository edit, including a one-file README or docs 
 2. **Check before editing.** Before changing the first repository file, confirm both the Issue URL and that the checkout is on a dedicated task branch from the current base. Use the Issue number in the branch name. If a GitHub attempt fails, record the local ID and use the temporary branch procedure in the tracker guide. Wait for any requested tool approval at this step.
 3. **Deliver.** Run the [local checks](CONTRIBUTING.md#mandatory-pre-pr-checks), commit the scoped changes, push the task branch, and open or update a PR as a draft by default. Use `Refs #<number>` in the PR. Wait for CI on the latest commit, then report the Issue and PR URLs, local and CI results, and any remaining blocker. The owner decides when to merge and closes the Issue after acceptance.
 
+## GitHub 写作语言
+
+AGY 创建或更新 Issue 和 PR（MR）时，标题中的摘要和正文（含小节标题、清单及测试说明）均使用简体中文。保留 Conventional Commits 前缀、`Refs #<number>`、命令、代码标识符和原始报错。提交前检查即将发布的标题和正文。
+
 ## Agent skills
 
 ### Issue tracker
