@@ -66,7 +66,7 @@ class CaptureResult(BaseModel):
 
 
 class EnrichmentResult(BaseModel):
-    """Structured Enrichment output produced by Codex CLI or written back via MCP."""
+    """Structured Enrichment output produced by an AI Backend."""
 
     summary: str
     key_takeaways: list[str] = Field(default_factory=list)

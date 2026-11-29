@@ -11,6 +11,7 @@ from fastapi import APIRouter, Request, Response
 from fastapi.responses import JSONResponse
 
 from app.config import Settings, get_settings
+from app.enrichment_diagnostics import sanitize_enrichment_error
 from app.models import ArticleDetail, ArticleSummary
 from app.storage import ArticleStorage
 
@@ -246,7 +247,7 @@ def _serialize_article_detail(
         "reuse_contexts": list(article.reuse_contexts),
         "topic": article.topic,
         "image_count": article.image_count,
-        "enrichment_error": article.enrichment_error,
+        "enrichment_error": sanitize_enrichment_error(article.enrichment_error),
         "web_url": _article_web_url(settings, article.id),
         "annotations": [
             {

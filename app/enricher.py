@@ -27,6 +27,20 @@ from app.agy_runner import (
     wrap_command_for_agy_user,
 )
 from app.config import Settings
+from app.enrichment_diagnostics import (
+    AGY_FAILURE_STATUSES as _FAILURE_STATUSES,
+)
+from app.enrichment_diagnostics import (
+    ENRICHMENT_FAILED,
+    ENRICHMENT_TIMEOUT,
+    INVALID_FORMAT,
+    json_error_detail,
+    sanitize_enrichment_error,
+    stderr_signal_suffix,
+)
+from app.enrichment_diagnostics import (
+    stderr_signals as _stderr_signals,
+)
 from app.models import ArticleDetail, EnrichmentResult
 
 logger = logging.getLogger(__name__)
@@ -58,6 +72,21 @@ ENRICHMENT_SCHEMA: dict[str, Any] = {
 class EnrichmentError(Exception):
     """Raised when AGY CLI Enrichment fails, times out, or returns invalid output."""
 
+    def __init__(
+        self, message: str, *, stage: str = "runner", error_type: str = "EnrichmentError"
+    ) -> None:
+        super().__init__(sanitize_enrichment_error(message) or ENRICHMENT_FAILED)
+        self.stage = stage
+        self.error_type = error_type
+
+
+_JSON_DECODER = json.JSONDecoder()
+_OPENING_FENCE = re.compile(r"```(?:json)?(?=\s|[\[{]|```|$)", re.IGNORECASE)
+_CLOSING_FENCE = re.compile(r"^[ \t]*```[ \t]*\r?$", re.MULTILINE)
+_JSON_FENCE = re.compile(r"```[ \t]*json\b", re.IGNORECASE)
+_FENCED_BLOCK = re.compile(r"```[^\n`]*\r?\n(.*?)```", re.DOTALL)
+_JSON_STRUCTURE_START = re.compile(r"[\[{]")
+
 
 @dataclass(frozen=True)
 class _CliOutcome:
@@ -80,11 +109,11 @@ def _strip_json_fences(raw: str) -> str:
     return text
 
 
-def _clean_string_list(items: list[Any], deduplicate: bool = False) -> list[str]:
+def _clean_string_list(items: list[str], deduplicate: bool = False) -> list[str]:
     result: list[str] = []
     seen: set[str] = set()
     for item in items:
-        text = str(item).strip()
+        text = item.strip()
         if not text:
             continue
         if deduplicate:
@@ -96,26 +125,136 @@ def _clean_string_list(items: list[Any], deduplicate: bool = False) -> list[str]
     return result
 
 
-def _stderr_signals(stderr_text: str) -> list[str]:
-    signals: list[str] = []
-    if re.search(r"\bsoft-denying\b", stderr_text, re.IGNORECASE):
-        if re.search(r'\bsoft-denying tool confirmation "ReadFile"', stderr_text, re.IGNORECASE):
-            signals.append('Print mode: soft-denying tool confirmation "ReadFile"')
+def _invalid_format(
+    detail: str, *, stage: str, error_type: str = "EnrichmentError"
+) -> EnrichmentError:
+    return EnrichmentError(f"{INVALID_FORMAT}（{detail}）", stage=stage, error_type=error_type)
+
+
+def _invalid_json(exc: json.JSONDecodeError, *, stage: str) -> EnrichmentError:
+    return _invalid_format(
+        json_error_detail(exc, outer=stage == "outer_json"),
+        stage=stage,
+        error_type=type(exc).__name__,
+    )
+
+
+def _validate_schema(data: dict[str, Any], *, diagnostics: str = "") -> dict[str, Any]:
+    required = ENRICHMENT_SCHEMA["required"]
+    for field in required:
+        if field not in data:
+            raise _invalid_format(
+                f"Schema invalid: missing field {field}{diagnostics}", stage="schema"
+            )
+    if len(data) != len(required):
+        raise _invalid_format(f"Schema invalid: unexpected fields{diagnostics}", stage="schema")
+
+    for field, spec in ENRICHMENT_SCHEMA["properties"].items():
+        value = data[field]
+        if spec["type"] == "string":
+            if not isinstance(value, str):
+                raise _invalid_format(
+                    f"Schema invalid: {field} must be a string{diagnostics}", stage="schema"
+                )
+            if field == "summary" and not value.strip():
+                raise _invalid_format(
+                    f"Schema invalid: summary must not be empty{diagnostics}", stage="schema"
+                )
+        elif not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+            raise _invalid_format(
+                f"Schema invalid: {field} must be a list of strings{diagnostics}", stage="schema"
+            )
+    return data
+
+
+def _is_json_value(text: str) -> bool:
+    try:
+        json.loads(text)
+    except json.JSONDecodeError:
+        return False
+    except (ValueError, RecursionError):
+        # Treat JSON beyond the parser's size or nesting limits as ambiguous.
+        return True
+    return True
+
+
+def _has_unwrapped_json(segment: str) -> bool:
+    try:
+        _, end = _JSON_DECODER.raw_decode(segment)
+    except json.JSONDecodeError:
+        pass
+    except (ValueError, RecursionError):
+        return True
+    else:
+        if end == len(segment) or segment[end].isspace():
+            return True
+
+    lines = map(str.strip, segment.splitlines())
+    if any(_is_json_value(line) for line in lines if line):
+        return True
+    for candidate in _JSON_STRUCTURE_START.finditer(segment):
+        try:
+            _JSON_DECODER.raw_decode(segment, candidate.start())
+        except json.JSONDecodeError:
+            continue
+        except (ValueError, RecursionError):
+            pass
+        return True
+    return False
+
+
+def _contains_extra_json(tail: str) -> bool:
+    if tail.startswith(("{", "[", "```")) or _JSON_FENCE.search(tail) or _is_json_value(tail):
+        return True
+    if _has_unwrapped_json(tail):
+        return True
+    return any(
+        _has_unwrapped_json(block.group(1).strip()) for block in _FENCED_BLOCK.finditer(tail)
+    )
+
+
+def _parse_response(raw: str) -> dict[str, Any]:
+    text = raw.strip()
+    body = text
+    after_fence = len(text)
+    if opening := _OPENING_FENCE.match(text):
+        text = text[opening.end() :].lstrip()
+        if closing := _CLOSING_FENCE.search(text):
+            body = text[: closing.start()]
+            after_fence = closing.end()
+        elif text.endswith("```"):
+            body = text[:-3]  # Also accept whole-string fences on a single line.
+            after_fence = len(text)
+        elif not text:
+            body = ""
         else:
-            signals.append("soft-denying tool confirmation")
-    if re.search(r"\bCancelCascadeInvocation\b", stderr_text, re.IGNORECASE):
-        signals.append("CancelCascadeInvocation requested")
-    for signal in ("denied", "error", "failed", "permission", "canceled", "cancelled"):
-        if re.search(rf"\b{signal}\b", stderr_text, re.IGNORECASE):
-            signals.append(signal)
-    return signals
+            raise _invalid_format("Unclosed response fence", stage="response_json")
 
+    if not body.strip():
+        raise _invalid_format("Empty response", stage="response_json")
+    try:
+        parsed, end = _JSON_DECODER.raw_decode(body)
+    except json.JSONDecodeError as exc:
+        raise _invalid_json(exc, stage="response_json") from None
+    except (ValueError, RecursionError) as exc:
+        raise _invalid_format(
+            "Response JSON exceeds parser limits",
+            stage="response_json",
+            error_type=type(exc).__name__,
+        ) from None
+    if not isinstance(parsed, dict):
+        raise _invalid_format("Response JSON must be an object", stage="response_json")
+    _validate_schema(parsed)
 
-def _format_stderr_diagnostics(stderr_text: str) -> str:
-    signals = _stderr_signals(stderr_text)
-    if signals:
-        return ", ".join(signals)
-    return " ".join(stderr_text.split())[:240]
+    # Check each side of the closing fence so prose on one side cannot mask JSON on the other.
+    for offset, remainder in ((end, body[end:]), (after_fence, text[after_fence:])):
+        tail = remainder.lstrip()
+        if tail and _contains_extra_json(tail.rstrip()):
+            pos = offset + len(remainder) - len(tail)
+            raise _invalid_json(
+                json.JSONDecodeError("Extra data", text, pos), stage="response_tail"
+            )
+    return parsed
 
 
 def _redact_stderr(stderr_text: str) -> str:
@@ -141,10 +280,7 @@ def _has_empty_agy_response(stdout_text: str) -> bool:
         return False
     if not isinstance(data, dict) or _AGY_ENVELOPE_KEYS.isdisjoint(data):
         return False
-    inner = data.get("response")
-    if isinstance(inner, str):
-        inner = _strip_json_fences(inner)
-    return inner is None or inner == "" or inner == {}
+    return _is_empty_response(data.get("response"))
 
 
 @contextmanager
@@ -163,7 +299,11 @@ def _enrichment_session(drop_privileges: bool) -> Iterator[Path]:
             with suppress(FileNotFoundError):
                 (tmp_path / "work").rmdir()
         except OSError as exc:
-            logger.warning("Leaving AGY session directory %s after work cleanup: %s", tmp_path, exc)
+            logger.warning(
+                "Leaving AGY session directory %s after work cleanup: %s",
+                tmp_path,
+                type(exc).__name__,
+            )
         else:
             shutil.rmtree(tmp_path)
 
@@ -190,7 +330,7 @@ async def _clean_agy_work_dir(work_dir: Path, settings: Settings, env: dict[str,
                 proc.kill()
                 await asyncio.wait_for(proc.communicate(), timeout=1)
     except Exception as exc:
-        logger.warning("AGY work cleanup failed for %s: %s", work_dir, exc)
+        logger.warning("AGY work cleanup failed for %s: %s", work_dir, type(exc).__name__)
     else:
         stderr_text = stderr_bytes.decode("utf-8", errors="replace").strip()
         expected_errors = {
@@ -201,10 +341,9 @@ async def _clean_agy_work_dir(work_dir: Path, settings: Settings, env: dict[str,
         # Only the parent can unlink work/ from the root-owned session directory.
         if proc.returncode != 0 and stderr_text not in expected_errors:
             logger.warning(
-                "AGY work cleanup failed for %s (exit %s): %s",
+                "AGY work cleanup failed for %s (exit %s)",
                 work_dir,
                 proc.returncode,
-                _redact_stderr(stderr_text)[:2000],
             )
 
 
@@ -240,71 +379,52 @@ def _build_enrichment_settings() -> dict[str, Any]:
     }
 
 
-def _is_valid_structured_output(output: dict[str, Any]) -> bool:
-    if not set(ENRICHMENT_SCHEMA["required"]).issubset(output.keys()) or not output.keys() <= (
-        ENRICHMENT_SCHEMA["properties"].keys()
-    ):
-        return False
-    summary = output["summary"]
-    if not isinstance(summary, str) or not summary.strip() or not isinstance(output["topic"], str):
-        return False
-    for field in ("key_takeaways", "tags", "reuse_contexts"):
-        items = output[field]
-        if not isinstance(items, list) or not all(isinstance(item, str) for item in items):
-            return False
-    return True
+def _is_empty_response(inner: Any) -> bool:
+    return (
+        inner is None or (isinstance(inner, str) and not _strip_json_fences(inner)) or inner == {}
+    )
 
 
 def _unwrap_agy_json_envelope(data: dict[str, Any], *, stderr_text: str = "") -> dict[str, Any]:
-    """Unwrap `agy --output-format json` response envelopes while accepting direct schema dicts."""
-    # Standard `agy --output-format json` wrapper:
-    # {"conversation_id": "...", "status": "SUCCESS", "response": "<json string>", ...}
+    """Validate direct Enrichment output or unwrap and validate an AGY envelope."""
+    if "summary" in data and ("key_takeaways" in data or "tags" in data or "topic" in data):
+        return _validate_schema(data)
+
     if not _AGY_ENVELOPE_KEYS.isdisjoint(data):
         raw_status = data.get("status")
-        status = "" if raw_status is None else str(raw_status).strip().upper()
-        error_msg = str(data.get("error") or "").strip()
+        status = raw_status.strip().upper() if isinstance(raw_status, str) else ""
+        if raw_status is not None and not isinstance(raw_status, str):
+            status = "ERROR"
+        error = data.get("error")
+        has_error = bool(error.strip() if isinstance(error, str) else error)
         inner = data.get("response")
-        if isinstance(inner, str):
-            inner = _strip_json_fences(inner)
-
-        if status not in {"", "SUCCESS"} or (error_msg and not inner):
-            diagnostics = _format_stderr_diagnostics(stderr_text)
-            detail = f" (stderr: {diagnostics})" if diagnostics else ""
+        is_empty = _is_empty_response(inner)
+        if status not in {"", "SUCCESS"} or (has_error and (is_empty or not inner)):
+            safe_status = status if status in _FAILURE_STATUSES else "ERROR"
             raise EnrichmentError(
-                f"AGY CLI returned failure status={status or 'ERROR'}: "
-                f"{error_msg or 'unknown error'}{detail}"
+                f"{ENRICHMENT_FAILED}（AGY status: {safe_status}{stderr_signal_suffix(stderr_text)}）",
+                stage="envelope",
             )
 
-        if inner is None or inner == "" or inner == {}:
+        if is_empty:
+            signals = stderr_signal_suffix(stderr_text)
             structured_output = data.get("structured_output")
-            if isinstance(structured_output, dict) and _is_valid_structured_output(
-                structured_output
-            ):
-                return structured_output
-            diagnostics = _format_stderr_diagnostics(stderr_text)
-            detail = f", stderr: {diagnostics}" if diagnostics else ""
-            raise EnrichmentError(
-                f"AGY CLI JSON envelope contained an empty 'response' "
-                f"(status={status or 'missing'}{detail})."
-            )
+            if isinstance(structured_output, dict):
+                status_suffix = f"; AGY status: {status}" if status else ""
+                return _validate_schema(structured_output, diagnostics=f"{status_suffix}{signals}")
+            if inner != {} or "structured_output" in data:
+                raise _invalid_format(
+                    f"Empty response; AGY status: {status or 'MISSING'}{signals}",
+                    stage="envelope",
+                )
 
         if isinstance(inner, dict):
-            return inner
+            return _validate_schema(inner)
         if isinstance(inner, str):
-            try:
-                parsed = json.loads(inner)
-            except json.JSONDecodeError as exc:
-                raise EnrichmentError(
-                    f"AGY CLI 'response' field is not valid JSON: {exc}; preview={inner[:200]!r}"
-                ) from exc
-            if not isinstance(parsed, dict):
-                raise EnrichmentError("AGY CLI 'response' JSON must be an object.")
-            return parsed
-        raise EnrichmentError(
-            f"Unsupported 'response' field type in AGY JSON envelope: {type(inner).__name__}"
-        )
+            return _parse_response(inner)
+        raise _invalid_format("Unsupported response type", stage="envelope")
 
-    return data
+    return _validate_schema(data)
 
 
 class AgyEnricher:
@@ -449,18 +569,24 @@ class AgyEnricher:
                         cwd=str(tmp_path),
                         env=env,
                     )
-                except FileNotFoundError as exc:
-                    missing = exc.filename or (cmd[0] if cmd else self.settings.agy_bin)
+                except FileNotFoundError:
                     raise EnrichmentError(
-                        f"Required binary not found for AGY enrichment: '{missing}'"
-                    ) from exc
+                        f"{ENRICHMENT_FAILED}（AGY binary missing）",
+                        stage="launch",
+                        error_type="FileNotFoundError",
+                    ) from None
                 except Exception as exc:
-                    raise EnrichmentError(f"Failed to launch AGY CLI: {exc}") from exc
+                    raise EnrichmentError(
+                        f"{ENRICHMENT_FAILED}（AGY launch failed）",
+                        stage="launch",
+                        error_type=type(exc).__name__,
+                    ) from None
 
+                wait_seconds = timeout + 15
                 try:
                     stdout_bytes, stderr_bytes = await asyncio.wait_for(
                         proc.communicate(input=prompt.encode("utf-8")),
-                        timeout=timeout + 15,
+                        timeout=wait_seconds,
                     )
                 except (TimeoutError, asyncio.CancelledError) as exc:
                     try:
@@ -470,7 +596,11 @@ class AgyEnricher:
                         pass
                     if isinstance(exc, asyncio.CancelledError):
                         raise
-                    raise EnrichmentError(f"AGY CLI timed out after {timeout}s") from exc
+                    raise EnrichmentError(
+                        f"{ENRICHMENT_TIMEOUT}（AGY wait: {wait_seconds}s）",
+                        stage="communicate",
+                        error_type="TimeoutError",
+                    ) from None
 
                 stdout_text = stdout_bytes.decode("utf-8", errors="replace").strip()
                 raw_stderr = stderr_bytes.decode("utf-8", errors="replace")
@@ -487,18 +617,15 @@ class AgyEnricher:
                         logger.info("AGY CLI stderr: %s", stderr_text[:2000])
 
                 if proc.returncode != 0:
-                    detail = (
-                        _format_stderr_diagnostics(stderr_text)
-                        or " ".join(stdout_text.split())[:240]
+                    signals = stderr_signal_suffix(stderr_text)
+                    raise EnrichmentError(
+                        f"{ENRICHMENT_FAILED}（AGY exit code: {proc.returncode}{signals}）",
+                        stage="exit",
                     )
-                    suffix = f": {detail}" if detail else ""
-                    raise EnrichmentError(f"AGY CLI failed (exit {proc.returncode}){suffix}")
 
                 if not stdout_text:
-                    detail = _format_stderr_diagnostics(stderr_text)
-                    suffix = f": {detail}" if detail else ""
-                    raise EnrichmentError(
-                        f"AGY CLI completed without producing any output{suffix}."
+                    raise _invalid_format(
+                        f"Empty response{stderr_signal_suffix(stderr_text)}", stage="stdout"
                     )
 
                 return _CliOutcome(stdout=stdout_text, stderr=stderr_text)
@@ -547,7 +674,11 @@ class AgyEnricher:
         except EnrichmentError:
             raise
         except Exception as exc:
-            raise EnrichmentError(f"Enrichment runner raised an error: {exc}") from exc
+            raise EnrichmentError(
+                f"{ENRICHMENT_FAILED}（Runner failed）",
+                stage="runner",
+                error_type=type(exc).__name__,
+            ) from None
 
         stderr_text = ""
         if isinstance(raw_output, _CliOutcome):
@@ -555,7 +686,7 @@ class AgyEnricher:
             raw_output = raw_output.stdout
 
         if isinstance(raw_output, EnrichmentResult):
-            return raw_output
+            raw_output = dict(raw_output)
 
         if isinstance(raw_output, dict):
             data = raw_output
@@ -564,31 +695,27 @@ class AgyEnricher:
             try:
                 data = json.loads(cleaned)
             except json.JSONDecodeError as exc:
-                raise EnrichmentError(
-                    f"AGY CLI returned invalid JSON: {exc}; preview={cleaned[:200]!r}"
-                ) from exc
+                raise _invalid_json(exc, stage="outer_json") from None
+            except (ValueError, RecursionError) as exc:
+                raise _invalid_format(
+                    "Outer JSON exceeds parser limits",
+                    stage="outer_json",
+                    error_type=type(exc).__name__,
+                ) from None
         else:
-            raise EnrichmentError(
-                f"Unsupported enrichment output type: {type(raw_output).__name__}"
-            )
+            raise _invalid_format("Unsupported output type", stage="outer_json")
 
         if not isinstance(data, dict):
-            raise EnrichmentError("Enrichment output JSON must be an object.")
+            raise _invalid_format("Outer JSON must be an object", stage="outer_json")
 
         data = _unwrap_agy_json_envelope(data, stderr_text=stderr_text)
-        if not isinstance(data, dict):
-            raise EnrichmentError("Enrichment output JSON must be an object.")
-
-        try:
-            return EnrichmentResult(
-                summary=str(data.get("summary", "")).strip(),
-                key_takeaways=_clean_string_list(list(data.get("key_takeaways", []))),
-                tags=_clean_string_list(list(data.get("tags", [])), deduplicate=True),
-                reuse_contexts=_clean_string_list(list(data.get("reuse_contexts", []))),
-                topic=str(data.get("topic", "")).strip(),
-            )
-        except Exception as exc:
-            raise EnrichmentError(f"Failed to validate EnrichmentResult: {exc}") from exc
+        return EnrichmentResult(
+            summary=data["summary"].strip(),
+            key_takeaways=_clean_string_list(data["key_takeaways"]),
+            tags=_clean_string_list(data["tags"], deduplicate=True),
+            reuse_contexts=_clean_string_list(data["reuse_contexts"]),
+            topic=data["topic"].strip(),
+        )
 
 
 # Backwards-compatible alias kept for existing callers and tests (ADR-0005).

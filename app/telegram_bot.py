@@ -31,6 +31,7 @@ from app.channels.registry import ChannelRegistry
 from app.channels.router import parse_command
 from app.channels.telegram import TelegramChannel
 from app.config import Settings
+from app.enrichment_diagnostics import format_enrichment_error_for_chat
 from app.models import ArticleDetail
 from app.plugins import PluginContext, PluginManager, PluginResult
 from app.service import ArticleService
@@ -2122,7 +2123,7 @@ class TelegramBot:
             f"公众号：{html.escape(article.official_account)}",
         ]
         if article.status != "enriched":
-            err = article.enrichment_error or "等待整理"
+            err = format_enrichment_error_for_chat(article.enrichment_error)
             lines.append(
                 f"\n⚠️ 原文与图片已永久存档，但本次自动整理未完成（{html.escape(err)}）。可点击下方按钮重试。"
             )

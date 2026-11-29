@@ -13,7 +13,7 @@ A WeChat publishing identity that authors Articles, serving as a first-class gro
 _Avoid_: Feed, channel, subscription, blogger
 
 **Capture**:
-A user-initiated submission of an Article to the system for permanent preservation and organization.
+The permanent archiving of an **Article**'s text, media, and source metadata after a user submits it.
 _Avoid_: Forward, pull, sync, scrape
 
 **Re-capture**:
@@ -21,11 +21,15 @@ A subsequent Capture of an already-archived Article, recorded by incrementing it
 _Avoid_: Duplicate, repost, repeat
 
 **Enrichment**:
-The automated extraction of a structured summary, key takeaways, reuse contexts, and tags for a captured Article.
+The automated generation of a structured summary, key takeaways, tags, reuse contexts, and a topic for an archived **Article**.
 _Avoid_: Analysis, digestion, tagging
 
+**Re-enrichment**:
+A new **Enrichment** attempt for an archived **Article** after an earlier attempt. If the attempt fails, the archived **Article** and any usable metadata from prior **Enrichment** are preserved.
+_Avoid_: Re-capture, re-import
+
 **Annotation**:
-A personal note written by the user and bound to a specific Article to record thoughts or reuse intent.
+A personal note written by the user and bound to one **Article** to record thoughts or reuse intent. For an **Annotation** submitted through a **Channel**, a reply identifies the intended **Article**; a standalone note defaults to the most recently captured **Article** in the shared **Knowledge Base**.
 _Avoid_: Comment, memo, remark
 
 **Knowledge Base**:

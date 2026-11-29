@@ -25,6 +25,7 @@ from pydantic import BaseModel, Field
 from app.channels.qq.manager import QQChannelManager
 from app.channels.qq.onboarding import QQOnboardingError
 from app.config import Settings
+from app.enrichment_diagnostics import sanitize_enrichment_error
 from app.mcp_server import verify_mcp_bearer_token
 from app.service import ArticleService
 from app.web_auth import MIN_PASSWORD_LENGTH, WebAuthStore
@@ -1120,7 +1121,10 @@ def create_web_router(
         base = settings.public_base_url.rstrip("/")
         return JSONResponse(
             {
-                "article": article.model_dump(),
+                "article": {
+                    **article.model_dump(),
+                    "enrichment_error": sanitize_enrichment_error(article.enrichment_error),
+                },
                 "is_recapture": result.is_recapture,
                 "enrichment_queued": result.enrichment_queued,
                 "annotation": annotation_data,
@@ -1341,7 +1345,9 @@ def create_web_router(
             name="article.html",
             context={
                 **_sidebar_context(payload),
-                "article": article,
+                "article": article.model_copy(
+                    update={"enrichment_error": sanitize_enrichment_error(article.enrichment_error)}
+                ),
                 "article_html": article_html,
                 "notice_text": notice_text,
                 "active_nav": "",

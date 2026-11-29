@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -150,7 +152,7 @@ def test_mcp_protocol_and_all_six_tools(tmp_path: Path) -> None:
         "add_annotation",
     ]
 
-    def call_tool(req_id: int, name: str, arguments: dict) -> dict:
+    def call_tool_result(req_id: int, name: str, arguments: dict) -> dict:
         resp = client.post(
             "/mcp",
             headers=_mcp_headers(),
@@ -164,7 +166,10 @@ def test_mcp_protocol_and_all_six_tools(tmp_path: Path) -> None:
         assert resp.status_code == 200
         body = resp.json()["result"]
         assert body["isError"] is False
-        return json.loads(body["content"][0]["text"])
+        return body
+
+    def call_tool(req_id: int, name: str, arguments: dict) -> dict:
+        return json.loads(call_tool_result(req_id, name, arguments)["content"][0]["text"])
 
     # Tool 1: list_official_accounts
     accounts_data = call_tool(3, "list_official_accounts", {})
@@ -204,6 +209,32 @@ def test_mcp_protocol_and_all_six_tools(tmp_path: Path) -> None:
     assert total_chars == len(long_body)
     assert "".join(chunks) == long_body
 
+    legacy_previews = (
+        "MCP_LEGACY_MODEL_OUTPUT",
+        "'MCP_LEGACY_MODEL_OUTPUT_FIRST\nMCP_LEGACY_MODEL_OUTPUT_SECOND'",
+    )
+    for req_id, preview in enumerate(legacy_previews, start=30):
+        with closing(sqlite3.connect(storage.db_path)) as conn, conn:
+            conn.execute(
+                "UPDATE articles SET enrichment_error = ? WHERE id = ?",
+                (
+                    "AGY CLI 'response' field is not valid JSON: Extra data: line 31 column 1 (char 1222); "
+                    f"preview={preview}",
+                    art2.id,
+                ),
+            )
+        result = call_tool_result(req_id, "get_article", {"article_id": art2.id})
+        text_content = result["content"][0]["text"]
+        structured = result["structuredContent"]
+        assert json.loads(text_content) == structured
+        assert (
+            structured["enrichment_error"]
+            == "整理结果格式无效（Extra data at line 31 column 1, char 1222）"
+        )
+        for payload in (text_content, json.dumps(structured)):
+            assert "MCP_LEGACY_MODEL_OUTPUT" not in payload
+            assert "preview=" not in payload
+
     # Tool 4: list_unenriched
     unenriched_data = call_tool(20, "list_unenriched", {"limit": 10})
     assert unenriched_data["count"] == 1
@@ -228,7 +259,13 @@ def test_mcp_protocol_and_all_six_tools(tmp_path: Path) -> None:
     art2_reloaded = storage.get_article(art2.id)
     assert art2_reloaded is not None
     assert art2_reloaded.markdown_content == "原文内容尚未整理，等待 MCP 或 Codex 写回。"
+    assert art2_reloaded.enrichment_error is None
     assert call_tool(22, "list_unenriched", {})["count"] == 0
+
+    partial = call_tool(29, "update_article_metadata", {"article_id": art2.id, "tags": []})
+    assert partial["tags"] == []
+    for field in ("summary", "key_takeaways", "reuse_contexts", "topic", "status"):
+        assert partial[field] == updated_data[field]
 
     # Tool 6: add_annotation
     ann_data = call_tool(

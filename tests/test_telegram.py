@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -272,6 +274,49 @@ async def test_telegram_empty_token_start_is_graceful_noop(tmp_path: Path) -> No
     await bot.start()
     assert bot._poll_task is None
     await bot.stop()
+
+
+async def test_telegram_enrichment_card_uses_safe_concise_reason(tmp_path: Path) -> None:
+    bot, service, storage, _, _, _ = _make_tg_env(tmp_path)
+    try:
+        capture = await service.capture_url("https://mp.weixin.qq.com/s/TgDiagnostic")
+        article_id = capture.article.id
+        errors = (
+            "整理结果格式无效（Extra data at line 31 column 1, char 1222）",
+            "AGY CLI 'response' field is not valid JSON: Extra data: line 31 column 1 (char 1222); "
+            "preview=<TELEGRAM_LEGACY_MODEL_OUTPUT>",
+            "AGY CLI 'response' field is not valid JSON: Extra data: line 31 column 1 (char 1222); "
+            "preview='TELEGRAM_LEGACY_MODEL_OUTPUT_FIRST\nTELEGRAM_LEGACY_MODEL_OUTPUT_SECOND'",
+            "整理结果格式无效（Empty response; AGY status: SUCCESS; signals: "
+            'Print mode: soft-denying tool confirmation "ReadFile", CancelCascadeInvocation requested）',
+            "AGY CLI JSON envelope contained an empty 'response' (status=SUCCESS, stderr: "
+            'Print mode: soft-denying tool confirmation "ReadFile", CancelCascadeInvocation requested, '
+            "noise: TELEGRAM_LEGACY_MODEL_OUTPUT).; preview=stdout: hidden",
+        )
+        for error in errors:
+            with closing(sqlite3.connect(storage.db_path)) as conn, conn:
+                conn.execute(
+                    "UPDATE articles SET enrichment_error = ? WHERE id = ?", (error, article_id)
+                )
+            article = storage.get_article(article_id)
+            assert article is not None
+            card = bot._format_enriched_card(
+                article, f"https://kb.example.com/articles/{article_id}"
+            )
+            assert "整理结果格式无效" in card
+            assert "Extra data" not in card
+            assert "TELEGRAM_LEGACY_MODEL_OUTPUT" not in card
+            for diagnostic in (
+                "ReadFile",
+                "CancelCascadeInvocation",
+                "noise:",
+                "stderr:",
+                "stdout:",
+                "preview=",
+            ):
+                assert diagnostic not in card
+    finally:
+        await bot._client.aclose()  # type: ignore[union-attr]
 
 
 async def test_telegram_capture_recapture_callback_reenrich_and_reply_annotation_legacy_mode(
@@ -963,7 +1008,7 @@ async def test_telegram_notifies_user_with_retry_button_when_enrichment_fails(
     bot, service, storage, api_calls, _, _ = _make_tg_env(tmp_path)
     service.enricher = AgyEnricher(
         service.settings,
-        runner=lambda p: (_ for _ in ()).throw(RuntimeError("agy auth expired")),
+        runner=lambda p: {"response": '{\n"summary": "TELEGRAM_MODEL_OUTPUT",\n}'},
     )
     try:
         await bot.handle_update(
@@ -983,7 +1028,9 @@ async def test_telegram_notifies_user_with_retry_button_when_enrichment_fails(
 
         assert api_calls[-1][0] == "editMessageText"
         edit_payload = api_calls[-1][1]
-        assert "agy auth expired" in edit_payload["text"]
+        assert "整理结果格式无效" in edit_payload["text"]
+        assert "TELEGRAM_MODEL_OUTPUT" not in edit_payload["text"]
+        assert "at line" not in edit_payload["text"]
         buttons = edit_payload["reply_markup"]["inline_keyboard"][0]
         assert any(b.get("callback_data") == f"reenrich:{art.id}" for b in buttons)
     finally:
