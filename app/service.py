@@ -8,7 +8,8 @@ from collections.abc import Awaitable, Callable
 
 from app.backends import EnrichmentBackend, EnrichmentDisabledError, is_backend_enabled
 from app.config import Settings
-from app.enricher import CodexEnricher
+from app.enricher import CodexEnricher, EnrichmentError
+from app.enrichment_diagnostics import ENRICHMENT_FAILED, sanitize_enrichment_error
 from app.models import Annotation, ArticleDetail, CaptureResult
 from app.scraper import ArticleScraper
 from app.storage import ArticleStorage, canonicalize_url, generate_article_id
@@ -155,12 +156,23 @@ class ArticleService:
                 error=None,
             )
         except Exception as exc:
-            logger.warning("Enrichment failed for article %s: %s", article_id, exc)
+            stage, error_type, error = "service", type(exc).__name__, ENRICHMENT_FAILED
+            if isinstance(exc, EnrichmentError):
+                stage = exc.stage
+                error_type = exc.error_type
+                error = sanitize_enrichment_error(str(exc)) or ENRICHMENT_FAILED
+            logger.warning(
+                "Enrichment failed for article %s [stage=%s, type=%s]: %s",
+                article_id,
+                stage,
+                error_type,
+                error,
+            )
             updated = self.storage.update_enrichment(
                 article_id,
                 None,
                 status="unenriched",
-                error=str(exc),
+                error=error,
             )
 
         await self._notify_enriched(updated)

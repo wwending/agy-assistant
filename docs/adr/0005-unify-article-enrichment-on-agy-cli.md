@@ -4,7 +4,7 @@ status: accepted
 
 # Unify Article Enrichment on Host `agy` CLI After Cancelling Codex Subscription
 
-The user cancelled their Codex subscription and wants both the Personal Assistant and Knowledge Base Article Enrichment unified under their Antigravity (`agy` CLI `1.5.18`) account. We replace the `codex exec` enrichment runner with `agy -p --json-schema <schema> --output-format json --model gemini-3.8-flash-medium` (still keeping no artificial count caps on takeaways or tags and zero extra paid LLM API keys).
+The user cancelled their Codex subscription and wants both the Personal Assistant and Knowledge Base Article Enrichment unified under their Antigravity (`agy` CLI `1.5.18`) account. We replace the `codex exec` enrichment runner with `agy --json-schema <schema> --output-format json --model gemini-3.8-flash-medium`, passing the prompt via stdin and keeping takeaways and tags uncapped without adding paid LLM API keys.
 
 ## Considered Options
 
@@ -14,5 +14,5 @@ The user cancelled their Codex subscription and wants both the Personal Assistan
 
 ## Consequences
 
-- `app/enricher.py` invokes `agy -p --json-schema ... --output-format json --disable-slash-commands --model gemini-3.8-flash-medium` (with `AGY_CLI_DISABLE_AUTO_UPDATE=true` and `HTTP_PROXY`/`HTTPS_PROXY=http://127.0.0.1:7890`, `NO_PROXY=localhost,127.0.0.1,::1`).
+- `app/enricher.py` sends the prompt via stdin and invokes `agy --json-schema ... --output-format json --disable-slash-commands --model gemini-3.8-flash-medium --print-timeout <timeout>s` (with `AGY_CLI_DISABLE_AUTO_UPDATE=true` and `HTTP_PROXY`/`HTTPS_PROXY=http://127.0.0.1:7890`, `NO_PROXY=localhost,127.0.0.1,::1`).
 - Both interactive Assistant turns and Article Enrichment run under the same `assistant` user's `agy` auth state, serialized cleanly so VPS memory stays well within 3.8 GiB.

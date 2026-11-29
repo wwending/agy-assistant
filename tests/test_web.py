@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app.config import Settings
@@ -242,7 +245,39 @@ def test_app_lifespan_starts_and_stops_cleanly(tmp_path: Path) -> None:
     assert app.state.service.worker_running is False
 
 
-def test_web_article_page_shows_enrichment_error_when_unenriched(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "stored_error, expected, prior_summary",
+    [
+        (
+            "整理结果格式无效（Extra data at line 31 column 1, char 1222）",
+            "整理结果格式无效（Extra data at line 31 column 1, char 1222）",
+            "",
+        ),
+        (
+            "AGY CLI 'response' field is not valid JSON: Extra data: line 31 column 1 (char 1222); "
+            "preview=LEGACY_MODEL_OUTPUT",
+            "整理结果格式无效（Extra data at line 31 column 1, char 1222）",
+            "",
+        ),
+        (
+            "AGY CLI 'response' field is not valid JSON: Extra data: line 31 column 1 (char 1222); "
+            "preview='LEGACY_MODEL_OUTPUT_FIRST\nLEGACY_MODEL_OUTPUT_SECOND'",
+            "整理结果格式无效（Extra data at line 31 column 1, char 1222）",
+            "此前整理的摘要",
+        ),
+        (
+            "AGY CLI returned invalid JSON: Expecting value: line 1 column 1 (char 0)"
+            " LEGACY_MODEL_OUTPUT",
+            "整理结果格式无效（Outer JSON: Expecting value at line 1 column 1, char 0）",
+            "",
+        ),
+        ("AGY CLI failed (exit 1): LEGACY_MODEL_OUTPUT", "自动整理失败", ""),
+        ("codex cli timed out", "自动整理超时", ""),
+    ],
+)
+def test_web_article_and_capture_expose_only_safe_enrichment_error(
+    tmp_path: Path, stored_error: str, expected: str, prior_summary: str
+) -> None:
     client, storage, _ = _setup_web_app(tmp_path)
     art, _ = storage.upsert_captured_article(
         canonical_url="https://mp.weixin.qq.com/s/ErrDisplay01",
@@ -251,9 +286,27 @@ def test_web_article_page_shows_enrichment_error_when_unenriched(tmp_path: Path)
         official_account="测试号",
         markdown_content="完整原文",
     )
-    storage.update_enrichment(art.id, None, status="unenriched", error="codex cli timed out")
+    # Simulate an existing database row written before diagnostic sanitization.
+    with closing(sqlite3.connect(storage.db_path)) as conn, conn:
+        conn.execute(
+            "UPDATE articles SET summary = ?, enrichment_error = ? WHERE id = ?",
+            (prior_summary, stored_error, art.id),
+        )
 
     client.post("/login", data={"password": "my-private-password", "next": "/"})
     detail = client.get(f"/articles/{art.id}")
     assert detail.status_code == 200
-    assert "codex cli timed out" in detail.text
+    if prior_summary:
+        assert prior_summary in detail.text
+        assert f"上次重新整理失败：{expected}" in detail.text
+    else:
+        assert f"上次整理失败：{expected}" in detail.text
+    assert "LEGACY_MODEL_OUTPUT" not in detail.text
+    assert "preview=" not in detail.text
+
+    recapture = client.post("/api/capture", json={"url": art.canonical_url, "note": "重新收录"})
+    assert recapture.status_code == 200
+    assert recapture.json()["is_recapture"] is True
+    assert recapture.json()["article"]["enrichment_error"] == expected
+    assert "LEGACY_MODEL_OUTPUT" not in recapture.text
+    assert "preview=" not in recapture.text

@@ -631,7 +631,24 @@ async def test_stream_without_editable_preview_id_sends_final_reply():
     assert channel.edits == []
 
 
-async def test_router_on_enriched_ignores_untracked_and_reports_failure(service):
+@pytest.mark.parametrize(
+    "error, expected",
+    [
+        ("agy timeout", "自动整理超时"),
+        ("整理结果格式无效（Extra data at line 31 column 1, char 1222）", "整理结果格式无效"),
+        (
+            "AGY CLI 'response' field is not valid JSON: Extra data: line 31 column 1 (char 1222); "
+            "preview=QQ_LEGACY_MODEL_OUTPUT",
+            "整理结果格式无效",
+        ),
+        (
+            "AGY CLI 'response' field is not valid JSON: Extra data: line 31 column 1 (char 1222); "
+            "preview='QQ_LEGACY_MODEL_OUTPUT_FIRST\nQQ_LEGACY_MODEL_OUTPUT_SECOND'",
+            "整理结果格式无效",
+        ),
+    ],
+)
+async def test_router_on_enriched_ignores_untracked_and_reports_failure(service, error, expected):
     channel = RecordingChannel(
         capabilities=ChannelCapabilities(allows_plain_urls=False, supports_markdown=False)
     )
@@ -658,11 +675,14 @@ async def test_router_on_enriched_ignores_untracked_and_reports_failure(service)
             "id": "article",
             "title": "Test article",
             "status": "unenriched",
-            "enrichment_error": "agy timeout",
+            "enrichment_error": error,
         }
     )
     await router.on_enriched(failed)
     assert len(channel.sent) == 2
     assert channel.sent[1].reply_to_message_id == "42"
     assert "整理未完成" in channel.sent[1].text
-    assert "agy timeout" in channel.sent[1].text
+    assert expected in channel.sent[1].text
+    assert "Extra data" not in channel.sent[1].text
+    assert "QQ_LEGACY_MODEL_OUTPUT" not in channel.sent[1].text
+    assert "preview=" not in channel.sent[1].text

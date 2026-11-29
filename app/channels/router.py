@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol
 
 from app.backends.base import DISABLED_CHAT_MESSAGE, get_backend_name, is_backend_enabled
+from app.enrichment_diagnostics import format_enrichment_error_for_chat
 from app.plugins import PluginContext, PluginManager, PluginResult
 
 from .base import (
@@ -533,7 +534,7 @@ class AssistantRouter:
             lines = [f"📚 整理未完成：{article.title}{badge}"]
             if article.official_account:
                 lines.append(f"公众号：{article.official_account}")
-            err = article.enrichment_error or "等待整理"
+            err = format_enrichment_error_for_chat(article.enrichment_error)
             lines.append(f"\n⚠️ 原文与图片已永久存档，但本次自动整理未完成（{err}）。")
         else:
             lines = [f"📚 整理完成：{article.title}{badge}"]

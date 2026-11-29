@@ -17,6 +17,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import yaml
 
+from app.enrichment_diagnostics import sanitize_enrichment_error
 from app.models import AccountSummary, Annotation, ArticleDetail, ArticleSummary, EnrichmentResult
 
 _WECHAT_EPHEMERAL_PARAMS = {
@@ -593,6 +594,7 @@ class ArticleStorage:
         error: str | None = None,
     ) -> ArticleDetail:
         """Persist Enrichment results (or failure state) and update YAML frontmatter."""
+        error = sanitize_enrichment_error(error)
         with self._lock:
             with self._connect() as conn:
                 existing = conn.execute(
