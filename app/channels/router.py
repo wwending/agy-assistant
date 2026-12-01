@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import re
 import time
 import unicodedata
 from collections.abc import Awaitable, Callable, Sequence
@@ -10,6 +12,12 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol
 
 from app.backends.base import DISABLED_CHAT_MESSAGE, get_backend_name, is_backend_enabled
+from app.briefings import (
+    BriefingStore,
+    paginate_briefing_for_channel,
+    shanghai_today_str,
+    validate_briefing_date,
+)
 from app.enrichment_diagnostics import format_enrichment_error_for_chat
 from app.plugins import PluginContext, PluginManager, PluginResult
 
@@ -28,10 +36,12 @@ from .registry import ChannelRegistry
 
 if TYPE_CHECKING:
     from app.agy_runner import AgyStreamEvent
+    from app.briefing_service import DailyBriefingService
     from app.config import Settings
     from app.models import AccountSummary, Annotation, ArticleDetail, ArticleSummary, CaptureResult
 
 logger = logging.getLogger(__name__)
+_PAGE_TOKEN_RE = re.compile(r"^p?(\d+)$", re.IGNORECASE)
 _COMMAND_HELP = {
     "/start": "显示命令帮助",
     "/help": "显示命令帮助",
@@ -45,6 +55,7 @@ _COMMAND_HELP = {
     "/accounts": "列出公众号",
     "/search <query>": "搜索文章",
     "/note [--article <id>] <content>": "给指定文章或最近收录的文章添加笔记",
+    "/brief [日期|list|now|pN]": "查看或生成每日深度简报",
     "/jobs": "查看主动任务",
     "/weblogin": "获取网页端一次性登录链接与登录码",
 }
@@ -193,6 +204,8 @@ class AssistantRouter:
         agy_runner: RunnerProtocol | None = None,
         scheduler: SchedulerProtocol | None = None,
         web_auth: WebAuthProtocol | None = None,
+        briefing_store: BriefingStore | None = None,
+        briefing_service: DailyBriefingService | None = None,
         stream_edit_interval: float = 2.0,
         stream_edit_min_delta: int = 60,
         passive_reply_ttl_seconds: float = _DEFAULT_PASSIVE_REPLY_TTL_SECONDS,
@@ -205,11 +218,14 @@ class AssistantRouter:
         self.agy_runner = agy_runner
         self.scheduler = scheduler
         self.web_auth = web_auth
+        self.briefing_store = briefing_store
+        self.briefing_service = briefing_service
         self.stream_edit_interval = stream_edit_interval
         self.stream_edit_min_delta = stream_edit_min_delta
         self.passive_reply_ttl_seconds = passive_reply_ttl_seconds
         self._clock = clock
         self._pending_enrichments: dict[str, list[_PendingEnrichment]] = {}
+        self._background_tasks: set[asyncio.Task[None]] = set()
         self.plugin_context = (
             plugin_context
             if plugin_context is not None
@@ -344,6 +360,8 @@ class AssistantRouter:
             text = self._format_status(msg.session_key)
         elif command == "/jobs":
             text = self._format_jobs()
+        elif command == "/brief":
+            return await self._handle_brief_command(channel, msg, arg)
         elif command == "/weblogin":
             text = self._format_weblogin(channel, msg)
         elif command in {"/recent", "/accounts", "/search", "/note"}:
@@ -605,6 +623,218 @@ class AssistantRouter:
                     article.id,
                     target.session_key,
                 )
+
+    async def cancel_background_tasks(self) -> None:
+        """Cancel and await any background tasks spawned by commands (e.g. `/brief now`)."""
+        tasks = list(self._background_tasks)
+        self._background_tasks.clear()
+        for task in tasks:
+            task.cancel()
+        for task in tasks:
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+
+    async def wait_for_background_tasks(self) -> None:
+        """Await any currently running command background tasks."""
+        if self._background_tasks:
+            await asyncio.gather(*list(self._background_tasks), return_exceptions=True)
+
+    @staticmethod
+    def _parse_brief_args(arg: str) -> tuple[str, str | None, int]:
+        """Parse `/brief` arguments into `(mode, date_or_none, page)`."""
+        tokens = [t.strip() for t in (arg or "").split() if t.strip()]
+        if not tokens:
+            return "read", None, 1
+        first = tokens[0].lower()
+        if first in {"list", "ls", "history"}:
+            return "list", None, 1
+        if first in {"now", "gen", "generate"}:
+            return "now", None, 1
+
+        page_match = _PAGE_TOKEN_RE.fullmatch(first)
+        if page_match and len(tokens) == 1:
+            return "read", None, max(1, int(page_match.group(1)))
+
+        try:
+            date_str = validate_briefing_date(tokens[0])
+        except ValueError:
+            return "help", None, 1
+
+        page = 1
+        if len(tokens) >= 2:
+            pm = _PAGE_TOKEN_RE.fullmatch(tokens[1])
+            if not pm:
+                return "help", None, 1
+            page = max(1, int(pm.group(1)))
+        return "read", date_str, page
+
+    async def _handle_brief_command(
+        self, channel: Channel, msg: InboundMessage, arg: str
+    ) -> list[OutboundMessage]:
+        store = self.briefing_store or (
+            self.briefing_service.store if self.briefing_service is not None else None
+        )
+        if store is None:
+            return await self.send_reply(
+                channel,
+                msg.session_key,
+                "每日简报服务暂不可用。",
+                reply_to_message_id=msg.message_id,
+            )
+
+        mode, target_date, page = self._parse_brief_args(arg)
+        if mode == "help":
+            usage = (
+                "用法：\n"
+                "• /brief · 查看今日深度简报全文\n"
+                "• /brief p2 · 查看今日简报第 2 页\n"
+                "• /brief YYYY-MM-DD · 查看指定日期简报\n"
+                "• /brief list · 查看最近 10 期简报目录\n"
+                "• /brief now · 手动触发生成今日简报（若今日已生成则直接返回）"
+            )
+            return await self.send_reply(
+                channel, msg.session_key, usage, reply_to_message_id=msg.message_id
+            )
+
+        if mode == "list":
+            items = store.list_briefings(limit=10)
+            if not items:
+                return await self.send_reply(
+                    channel,
+                    msg.session_key,
+                    "还没有已归档的每日简报。可以发送 /brief now 立即生成今日简报。",
+                    reply_to_message_id=msg.message_id,
+                )
+            lines = ["📰 最近归档的每日深度简报"]
+            for item in items:
+                topic_suffix = f" · 知识：{item.knowledge_topic}" if item.knowledge_topic else ""
+                lines.append(
+                    f"• {item.date}｜{item.title}（约 {item.reading_minutes} 分钟{topic_suffix}）"
+                )
+            lines.append("\n发送 /brief YYYY-MM-DD 查看指定日期全文。")
+            return await self.send_reply(
+                channel, msg.session_key, "\n".join(lines), reply_to_message_id=msg.message_id
+            )
+
+        today = shanghai_today_str()
+        if mode == "now":
+            existing = store.get_briefing(today)
+            if existing is not None:
+                reply_text = (
+                    f"今日深度简报（{today}）已经生成，每天仅保留一篇无需重复生成。\n\n"
+                    f"{existing.teaser}"
+                )
+                return await self.send_reply(
+                    channel, msg.session_key, reply_text, reply_to_message_id=msg.message_id
+                )
+
+            service = self.briefing_service
+            if service is None:
+                return await self.send_reply(
+                    channel,
+                    msg.session_key,
+                    "每日简报生成服务暂不可用。",
+                    reply_to_message_id=msg.message_id,
+                )
+            if self.agy_runner is not None and not is_backend_enabled(self.agy_runner):
+                return await self.send_reply(
+                    channel,
+                    msg.session_key,
+                    DISABLED_CHAT_MESSAGE,
+                    reply_to_message_id=msg.message_id,
+                )
+            if service.is_generating(today):
+                return await self.send_reply(
+                    channel,
+                    msg.session_key,
+                    f"今日深度简报（{today}）正在生成中，请稍候片刻再发 /brief 查看。",
+                    reply_to_message_id=msg.message_id,
+                )
+
+            ack = await self.send_reply(
+                channel,
+                msg.session_key,
+                f"⏳ 正在联网检索并撰写今日深度简报（{today}），预计需要 2–4 分钟，完成后会自动发给你导读。",
+                reply_to_message_id=msg.message_id,
+            )
+
+            async def _run_generate() -> None:
+                try:
+                    gen = await service.generate_for_date(
+                        target_session_key=msg.session_key,
+                        date=today,
+                    )
+                    if gen.status in {"generated", "generated_fallback_saved", "already_exists"}:
+                        follow_up = gen.teaser
+                    elif gen.status == "disabled":
+                        follow_up = DISABLED_CHAT_MESSAGE
+                    else:
+                        follow_up = f"今日深度简报（{today}）生成失败，请稍后重试 /brief now。" + (
+                            f"\n原因：{gen.error}" if gen.error else ""
+                        )
+                    await self.send_reply(
+                        channel,
+                        msg.session_key,
+                        follow_up,
+                        reply_to_message_id=msg.message_id,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.exception("Background /brief now generation failed for %s", today)
+
+            task = asyncio.create_task(_run_generate(), name=f"brief-now-{today}")
+            self._background_tasks.add(task)
+            task.add_done_callback(self._background_tasks.discard)
+            return ack
+
+        # mode == "read"
+        lookup_date = target_date or today
+        briefing = store.get_briefing(lookup_date)
+        if briefing is None:
+            latest = store.get_latest_briefing()
+            if target_date is None:
+                if self.briefing_service is not None and self.briefing_service.is_generating(today):
+                    text = f"今日深度简报（{today}）正在生成中，请稍候片刻再试 /brief。"
+                elif latest is not None:
+                    text = (
+                        f"今日深度简报（{today}）尚未生成。\n"
+                        f"可以发送 /brief now 立即生成，或发送 /brief {latest.date} 查看最近一期。"
+                    )
+                else:
+                    text = f"今日深度简报（{today}）尚未生成，可以发送 /brief now 立即生成。"
+            else:
+                text = f"未找到 {lookup_date} 的每日简报归档。可发送 /brief list 查看已有期数。"
+            return await self.send_reply(
+                channel, msg.session_key, text, reply_to_message_id=msg.message_id
+            )
+
+        caps = channel.capabilities
+        max_chunks = 4 if channel.name == "qq" else 8
+        chunks, _resolved_page, _total_pages = paginate_briefing_for_channel(
+            briefing.body_markdown,
+            date=briefing.date,
+            title=briefing.title,
+            max_chunk_len=caps.max_message_len,
+            max_chunks_per_page=max_chunks,
+            allow_plain_urls=caps.allows_plain_urls,
+            supports_markdown=caps.supports_markdown,
+            page=page,
+        )
+        sent: list[OutboundMessage] = []
+        for chunk in chunks:
+            reply = OutboundMessage(
+                msg.session_key,
+                chunk,
+                msg.message_id,
+                None,
+                {},
+            )
+            await channel.send_message(reply)
+            sent.append(reply)
+        return sent
 
     def _format_weblogin(self, channel: Channel, msg: InboundMessage) -> str:
         if self.web_auth is None:

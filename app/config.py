@@ -61,6 +61,14 @@ class Settings(BaseSettings):
     morning_brief_time: str = "08:30"
     nightly_memory_time: str = "23:45"
 
+    # Daily Briefing (long-form archive-first news/tech/knowledge edition, ADR-0011)
+    daily_briefing_enabled: bool = False
+    daily_briefing_time: str = "06:00"
+    daily_briefing_model: str = ""
+    daily_briefing_timeout_seconds: int = 600
+    daily_briefing_retry_delay_seconds: int = 300
+    daily_briefing_target_session_key: str = ""
+
     @property
     def qq_api_base_url(self) -> str:
         if self.qq_bot_sandbox:
@@ -109,6 +117,29 @@ class Settings(BaseSettings):
         return None
 
     @property
+    def primary_qq_session_key(self) -> str | None:
+        """Return the C2C session key for the first configured QQ user OpenID, if any."""
+        for part in self.allowed_qq_user_openids.split(","):
+            openid = part.strip()
+            if openid:
+                return f"qq:c2c:{openid}"
+        return None
+
+    @property
+    def resolved_daily_briefing_target(self) -> str | None:
+        """Resolve the default Proactive Job destination for Daily Briefing (prefers QQ C2C)."""
+        explicit = self.daily_briefing_target_session_key.strip()
+        if explicit:
+            return explicit
+        return self.primary_qq_session_key or self.primary_telegram_session_key
+
+    @property
+    def resolved_daily_briefing_model(self) -> str:
+        """Resolve the AI model used to generate Daily Briefings (defaults to chat model)."""
+        explicit = self.daily_briefing_model.strip()
+        return explicit if explicit else self.agy_chat_model
+
+    @property
     def db_path(self) -> Path:
         """Path to the SQLite Knowledge Base database file."""
         return self.data_dir / "kb.sqlite3"
@@ -122,6 +153,11 @@ class Settings(BaseSettings):
     def articles_dir(self) -> Path:
         """Directory storing per-article Markdown files and localized images."""
         return self.data_dir / "articles"
+
+    @property
+    def briefings_dir(self) -> Path:
+        """Directory storing per-day Daily Briefing Markdown archives (`YYYY-MM-DD.md`)."""
+        return self.data_dir / "briefings"
 
     @property
     def normalized_base_url(self) -> str:

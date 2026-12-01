@@ -17,6 +17,9 @@ from app.backends import (
     get_backend_name,
     resolve_ai_backend,
 )
+from app.briefing_mcp import create_briefing_mcp_router
+from app.briefing_service import DailyBriefingService
+from app.briefings import BriefingStore
 from app.channels import (
     AssistantRouter,
     Channel,
@@ -84,7 +87,13 @@ def create_app(
         svc = service
         storage = svc.storage
 
-    sched = scheduler or ProactiveScheduler(settings=cfg, runner=runner)
+    briefing_store = BriefingStore(cfg.assistant_db_path, cfg.briefings_dir)
+    briefing_service = DailyBriefingService(settings=cfg, store=briefing_store, runner=runner)
+    sched = scheduler or ProactiveScheduler(
+        settings=cfg, runner=runner, briefing_service=briefing_service
+    )
+    if sched.briefing_service is None:
+        sched.briefing_service = briefing_service
     web_auth = WebAuthStore(cfg)
     qq_store = QQRuntimeStore(cfg)
     qq_pairing = QQPairingManager()
@@ -95,6 +104,7 @@ def create_app(
         web_auth.init_db()
         qq_store.init_db()
         runner.init_db()
+        briefing_store.init_db()
         sched.init_db()
 
     channel_registry = ChannelRegistry()
@@ -112,6 +122,8 @@ def create_app(
         agy_runner=runner,
         scheduler=sched,
         web_auth=web_auth,
+        briefing_store=briefing_store,
+        briefing_service=briefing_service,
         channel_registry=channel_registry,
         plugin_manager=plugin_manager,
         plugin_context=plugin_context,
@@ -125,6 +137,8 @@ def create_app(
         web_auth=web_auth,
         plugin_manager=plugin_manager,
         plugin_context=plugin_context,
+        briefing_store=briefing_store,
+        briefing_service=briefing_service,
     )
     telegram_channel = TelegramChannel(telegram_bot)
     channel_registry.register(telegram_channel)
@@ -167,6 +181,7 @@ def create_app(
         web_auth.init_db()
         qq_store.init_db()
         runner.init_db()
+        briefing_store.init_db()
         sched.init_db()
         sched.seed_default_jobs()
         svc.start_worker()
@@ -185,6 +200,7 @@ def create_app(
             sched.start()
             yield
         finally:
+            await router.cancel_background_tasks()
             await qq_manager.stop()
             await channel_registry.stop_all()
             await plugin_manager.shutdown()
@@ -206,6 +222,8 @@ def create_app(
     application.state.ai_backend_name = resolved_backend
     application.state.ai_backend_configured = (cfg.ai_backend or "auto").strip().lower()
     application.state.scheduler = sched
+    application.state.briefing_store = briefing_store
+    application.state.briefing_service = briefing_service
     application.state.telegram_bot = telegram_bot
     application.state.channel_registry = channel_registry
     application.state.plugin_manager = plugin_manager
@@ -226,12 +244,14 @@ def create_app(
 
     application.include_router(create_mcp_router(settings=cfg, storage=storage))
     application.include_router(create_scheduler_mcp_router(settings=cfg, scheduler=sched))
+    application.include_router(create_briefing_mcp_router(settings=cfg, store=briefing_store))
     application.include_router(
         create_web_router(
             settings=cfg,
             service=svc,
             web_auth=web_auth,
             qq_manager=qq_manager,
+            briefing_store=briefing_store,
         )
     )
 

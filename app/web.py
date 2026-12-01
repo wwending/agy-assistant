@@ -22,6 +22,7 @@ from fastapi.templating import Jinja2Templates
 from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
 from pydantic import BaseModel, Field
 
+from app.briefings import BriefingStore, extract_markdown_toc, validate_briefing_date
 from app.channels.qq.manager import QQChannelManager
 from app.channels.qq.onboarding import QQOnboardingError
 from app.config import Settings
@@ -283,13 +284,25 @@ def _login_redirect(request: Request) -> RedirectResponse:
     return RedirectResponse(url=login_url, status_code=303)
 
 
-def _render_markdown(markdown_text: str) -> str:
+_HEADING_HTML_RE = re.compile(r"<(h[23])>(.*?)</\1>", re.IGNORECASE | re.DOTALL)
+
+
+def _render_markdown(markdown_text: str, *, add_section_ids: bool = False) -> str:
     rendered = md_lib.markdown(
         markdown_text or "",
         extensions=["extra", "fenced_code", "tables", "nl2br", "sane_lists"],
     )
     rendered = _SCRIPT_TAG_RE.sub("", rendered)
     rendered = _INLINE_EVENT_RE.sub("", rendered)
+    if add_section_ids:
+        counter = 0
+
+        def _inject_id(match: re.Match[str]) -> str:
+            nonlocal counter
+            counter += 1
+            return f'<{match.group(1)} id="sec-{counter}">{match.group(2)}</{match.group(1)}>'
+
+        rendered = _HEADING_HTML_RE.sub(_inject_id, rendered)
     return rendered
 
 
@@ -307,12 +320,20 @@ def create_web_router(
     service: ArticleService,
     web_auth: WebAuthStore | None = None,
     qq_manager: QQChannelManager | None = None,
+    briefing_store: BriefingStore | None = None,
 ) -> APIRouter:
     router = APIRouter()
     storage = service.storage
     auth_store = web_auth if web_auth is not None else WebAuthStore(settings)
     if web_auth is None:
         auth_store.init_db()
+    b_store = (
+        briefing_store
+        if briefing_store is not None
+        else BriefingStore(settings.assistant_db_path, settings.briefings_dir)
+    )
+    if briefing_store is None:
+        b_store.init_db()
     templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
     templates.env.filters["short_time"] = _format_timestamp
 
@@ -327,11 +348,13 @@ def create_web_router(
         tags = storage.list_all_tags()
         unenriched = storage.list_unenriched(limit=500)
         total_articles = sum(acc.article_count for acc in accounts)
+        total_briefings = b_store.count_briefings()
         return {
             "sidebar_accounts": accounts,
             "sidebar_tags": tags,
             "total_articles": total_articles,
             "unenriched_count": len(unenriched),
+            "total_briefings": total_briefings,
             "is_default_password": auth_store.is_using_default_password(),
             "recovery_active": _is_recovery_active(session_payload),
             "recovery_minutes": _recovery_minutes_remaining(session_payload),
@@ -1434,6 +1457,63 @@ def create_web_router(
         return FileResponse(
             path=file_path,
             headers={"Cache-Control": "private, max-age=86400"},
+        )
+
+    @router.get("/briefings", response_class=HTMLResponse)
+    async def briefings_index(
+        request: Request,
+        q: str | None = Query(default=None),
+    ) -> Response:
+        payload = _read_session_payload(request, settings, auth_store)
+        if payload is None:
+            return _login_redirect(request)
+
+        query_text = (q or "").strip()
+        items = b_store.list_briefings(limit=60, query=query_text or None)
+        return templates.TemplateResponse(
+            request=request,
+            name="briefings.html",
+            context={
+                **_sidebar_context(payload),
+                "active_nav": "briefings",
+                "query": query_text,
+                "briefings": items,
+            },
+        )
+
+    @router.get("/briefings/{date}", response_class=HTMLResponse)
+    async def briefing_detail_page(
+        request: Request,
+        date: str,
+    ) -> Response:
+        payload = _read_session_payload(request, settings, auth_store)
+        if payload is None:
+            return _login_redirect(request)
+
+        try:
+            canonical_date = validate_briefing_date(date)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="Invalid briefing date") from exc
+
+        briefing = b_store.get_briefing(canonical_date)
+        if briefing is None:
+            raise HTTPException(status_code=404, detail="Briefing not found")
+
+        prev_date, next_date = b_store.get_adjacent_dates(canonical_date)
+        toc = extract_markdown_toc(briefing.body_markdown)
+        briefing_html = _render_markdown(briefing.body_markdown, add_section_ids=True)
+        return templates.TemplateResponse(
+            request=request,
+            name="briefing_detail.html",
+            context={
+                **_sidebar_context(payload),
+                "active_nav": "briefings",
+                "briefing": briefing,
+                "briefing_html": briefing_html,
+                "toc": toc,
+                "prev_date": prev_date,
+                "next_date": next_date,
+            },
         )
 
     return router

@@ -11,6 +11,12 @@
       "headers": {
         "Authorization": "Bearer __MCP_BEARER_TOKEN__"
       }
+    },
+    "daily-briefing": {
+      "url": "http://127.0.0.1:8765/mcp/briefings",
+      "headers": {
+        "Authorization": "Bearer __MCP_BEARER_TOKEN__"
+      }
     }
   }
 }

@@ -1,0 +1,24 @@
+---
+status: accepted
+---
+
+# Adopt Archive-First Daily Briefing with Single-Message Teaser Push and Passive Full-Text Pull
+
+We introduce **Daily Briefing** as a first-class, persisted long-form daily edition (AI/tech, software engineering, major news, and a daily learning concept with inline jargon explanations) separate from the existing short personal **Morning Check-in** (`morning-brief`). Because QQ Official Bot v2 severely restricts unprompted proactive push and splits messages at 1,800 characters (whereas an 8–10 minute Chinese edition runs 3,800–5,200 characters), we store each edition first in a dedicated SQLite + local Markdown archive (`data/briefings/YYYY-MM-DD.md`) served under the existing authenticated Web UI (`/briefings`), and have the scheduled `agy` turn persist the full Markdown via MCP (`save_daily_briefing`) while returning only a single `<= 1,200`-character teaser for proactive delivery. Users read the full edition either in the Web archive or in QQ via the deterministic `/brief` command, which uses passive replies (up to 4 chunks / 7,200 characters per turn, with pagination if ever exceeded) without consuming proactive push quota.
+
+## Considered Options
+
+- **Replace or Merge into Existing `morning-brief` (Morning Check-in)**: Keeps a single scheduled job, but mixes private personal Memory/Daily Logs with long-form public news, prevents independent model/timeout tuning, and blurs domain boundaries.
+- **Push Full 4,000–5,500 Character Briefing Directly to QQ at 06:00**: Avoids adding an archive store or `/brief` command, but splits every daily push into 3–4 active QQ API calls (rapidly exhausting or tripping QQ proactive limits), degrades long-form readability in plain-text chat bubbles, and leaves no searchable history.
+- **Host-Side RSS / Hacker News / GitHub Scraper Pipeline**: Improves deterministic feed coverage, but adds brittle third-party scraping and feed maintenance to the core host; instead we rely on `agy`'s built-in web search (matching the existing AI Backend model) backed by a dedicated model override, extended timeout, and one automatic retry.
+- **Parse Delimited Teaser and Body from `agy` Stdout**: Avoids adding MCP tools, but breaks when model formatting drifts and prevents the Assistant from querying past briefings during normal chat or deduplicating recent daily knowledge topics.
+- **Archive-First Store + Briefing MCP + Single-Message Teaser + Passive `/brief` Pull + Authenticated Web UI (Chosen)**: Fits the ADR-0007 four-layer extension model, guarantees at most one proactive push chunk per day, enables zero-latency full reading and 14-day topic deduplication, and keeps personal persona and topic preferences isolated in `.env` and `Private Overlay` (ADR-0006).
+
+## Consequences
+
+- `DAILY_BRIEFING_ENABLED` defaults to `false` (opt-in for open-source deployments) with `DAILY_BRIEFING_TIME=06:00`, `DAILY_BRIEFING_MODEL` defaulting to `agy_chat_model` (`gemini-4-neon-medium`), a dedicated 600-second turn timeout, and `DAILY_BRIEFING_TARGET_SESSION_KEY` preferring the first configured QQ C2C user before falling back to Telegram.
+- The Briefing MCP tools (`list_recent_briefings`, `get_daily_briefing`, `save_daily_briefing`) allow `agy` to inspect the previous 14 editions to avoid repeating daily learning concepts or stale stories, persist full editions cleanly, and answer follow-up questions about any archived briefing in chat.
+- Host-side safeguards protect QQ proactive quota: if the scheduled `agy` turn omits `save_daily_briefing` and emits a long reply directly, the host persists that output as the day's archive and truncates/extracts a `<= 1,200`-character single-message teaser for proactive delivery; if generation fails or times out without persisting, the scheduler retries once after 5 minutes.
+- Full-text reading in QQ uses `/brief` (default today, `/brief YYYY-MM-DD`, `/brief list`, `/brief now`) over passive replies, automatically paginating beyond 4 chunks (`~7,000` chars) so QQ never silently drops trailing chunks; the Web UI exposes `/briefings` and `/briefings/{date}` behind existing 30-day session cookie and `/weblogin` authentication.
+- Generation is strictly idempotent per Asia/Shanghai calendar day (`YYYY-MM-DD`, at most one edition per day with no overwriting): if today's edition already exists—including when triggered early via `/brief now` before `06:00`—the scheduled `06:00` run skips regeneration and duplicate delivery, and subsequent `/brief now` calls return the existing edition instead of overwriting it.
+- `workspace_template/.agents/skills/daily-briefing/SKILL.md` ships a generic, privacy-free editorial procedure synced automatically on container startup by `deploy/docker-entrypoint.sh`, while personal voice (such as 栖夏) and custom topic emphasis live in `private_overlay/`.

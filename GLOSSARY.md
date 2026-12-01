@@ -59,8 +59,16 @@ An append-only, date-partitioned journal of events, thoughts, and completed work
 _Avoid_: Transcript, dump, diary
 
 **Proactive Job**:
-A persisted one-shot reminder or recurring schedule that wakes the Assistant without user prompting and delivers actionable output to the user.
+A persisted one-shot reminder or recurring schedule that wakes the **Assistant** without user prompting and delivers actionable output to the user.
 _Avoid_: Cron, alarm, notification
+
+**Morning Check-in**:
+A brief, personal daily greeting generated from **Memory**, recent **Daily Logs**, recent **Knowledge Base** **Articles**, and today's **Proactive Jobs** (implemented by the `morning-brief` skill).
+_Avoid_: Daily briefing, news digest
+
+**Daily Briefing**:
+A persisted, long-form daily edition covering recent external news, technology, engineering updates, and a daily learning concept, archived for full reading and paired with a concise single-message teaser for chat delivery.
+_Avoid_: Newsletter, digest, news dump, morning-brief
 
 **Workspace Template**:
 The version-controlled, sanitized blueprint of system rules, hooks, skills, and placeholder Memory shipped in the repository for any self-hoster to bootstrap a new Assistant workspace.

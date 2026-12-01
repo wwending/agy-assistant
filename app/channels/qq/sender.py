@@ -48,7 +48,7 @@ class QQMessageSender:
         api_base_url: str,
         http_client: httpx.AsyncClient | None = None,
         timeout: float = 15.0,
-        seq_ttl_seconds: float = 300.0,
+        seq_ttl_seconds: float = 3600.0,
         seq_max_entries: int = 2048,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:

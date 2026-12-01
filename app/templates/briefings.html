@@ -1,0 +1,65 @@
+{% extends "base.html" %}
+{% block title %}每日简报 · 微信文章知识库{% endblock %}
+
+{% block content %}
+<div class="toolbar">
+  <form class="search-form" method="get" action="/briefings">
+    <input
+      class="input"
+      type="search"
+      name="q"
+      value="{{ query }}"
+      placeholder="搜索早报日期、标题、知识点、导读或全文内容..."
+    />
+    <button type="submit" class="btn btn-secondary">搜索</button>
+  </form>
+</div>
+
+{% if query %}
+<div class="active-filters">
+  <span>当前筛选：</span>
+  <span class="filter-chip">关键词：{{ query }}</span>
+  <a href="/briefings" style="margin-left:4px;">清除筛选</a>
+</div>
+{% endif %}
+
+{% if briefings %}
+<section class="article-list">
+  {% for item in briefings %}
+  <article class="article-card">
+    <div class="card-meta-top">
+      <span class="account-badge">{{ item.date }}</span>
+      <span class="status-badge status-enriched">约 {{ item.reading_minutes }} 分钟 · {{ item.char_count }} 字</span>
+      {% if item.knowledge_topic %}
+      <span class="resonance-badge">💡 {{ item.knowledge_topic }}</span>
+      {% endif %}
+      <span style="margin-left:auto;">{{ item.updated_at | short_time }}</span>
+    </div>
+
+    <h2 class="card-title">
+      <a href="/briefings/{{ item.date }}">{{ item.title }}</a>
+    </h2>
+
+    {% if item.teaser %}
+    <p class="card-summary" style="white-space: pre-line;">{{ item.teaser }}</p>
+    {% endif %}
+
+    {% if item.topics %}
+    <div class="card-footer">
+      <div class="card-tags">
+        {% for t in item.topics %}
+        <a class="tag-pill" href="/briefings?q={{ t | urlencode }}">#{{ t }}</a>
+        {% endfor %}
+      </div>
+    </div>
+    {% endif %}
+  </article>
+  {% endfor %}
+</section>
+{% else %}
+<div class="empty-state">
+  <p style="font-size:16px;font-weight:600;margin:0 0 6px;">暂无已归档的每日简报</p>
+  <p style="margin:0;">开启定时任务或通过 QQ / Telegram 发送 <code>/brief now</code> 即可生成并归档今日深度简报。</p>
+</div>
+{% endif %}
+{% endblock %}

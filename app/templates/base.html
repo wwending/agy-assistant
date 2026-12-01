@@ -51,6 +51,10 @@
           <span class="nav-label">公众号目录</span>
           <span class="nav-count">{{ sidebar_accounts|length }}</span>
         </a>
+        <a class="nav-item {% if active_nav == 'briefings' %}active{% endif %}" href="/briefings">
+          <span class="nav-label">☀️ 每日简报</span>
+          <span class="nav-count">{{ total_briefings | default(0) }}</span>
+        </a>
       </nav>
 
       {% if sidebar_accounts %}

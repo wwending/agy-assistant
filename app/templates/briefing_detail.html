@@ -1,0 +1,81 @@
+{% extends "base.html" %}
+{% block title %}{{ briefing.title }} · 每日简报{% endblock %}
+
+{% block content %}
+<div style="margin-bottom: 16px; display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:10px;">
+  <a href="/briefings" style="font-size:14px;">← 返回每日简报归档</a>
+  <div style="display:flex; gap:10px; align-items:center;">
+    {% if prev_date %}
+    <a class="btn btn-secondary btn-sm" href="/briefings/{{ prev_date }}">← 上一期 ({{ prev_date }})</a>
+    {% endif %}
+    {% if next_date %}
+    <a class="btn btn-secondary btn-sm" href="/briefings/{{ next_date }}">下一期 ({{ next_date }}) →</a>
+    {% endif %}
+  </div>
+</div>
+
+<div class="article-layout">
+  <article class="article-paper">
+    <header class="article-header">
+      <div class="card-meta-top">
+        <span class="account-badge">{{ briefing.date }}</span>
+        <span class="status-badge status-enriched">预计阅读 {{ briefing.reading_minutes }} 分钟</span>
+        {% if briefing.knowledge_topic %}
+        <span class="resonance-badge">💡 每日知识：{{ briefing.knowledge_topic }}</span>
+        {% endif %}
+      </div>
+
+      <h1 class="article-h1">{{ briefing.title }}</h1>
+
+      <div class="article-meta-row">
+        <span>字数 {{ briefing.char_count }}</span>
+        <span>生成于 {{ briefing.created_at | short_time }}</span>
+        {% if briefing.model %}<span>模型 {{ briefing.model }}</span>{% endif %}
+      </div>
+    </header>
+
+    <div class="prose">
+      {{ briefing_html | safe }}
+    </div>
+  </article>
+
+  <aside class="detail-aside">
+    {% if toc %}
+    <section class="panel" aria-label="章节目录">
+      <div class="panel-header">
+        <h2 class="panel-title">📑 本期目录</h2>
+      </div>
+      <ul class="panel-list">
+        {% for sec in toc %}
+        <li style="{% if sec.level >= 3 %}margin-left: 12px; font-size: 13px;{% endif %}">
+          <a href="#{{ sec.id }}">{{ sec.title }}</a>
+        </li>
+        {% endfor %}
+      </ul>
+    </section>
+    {% endif %}
+
+    {% if briefing.knowledge_topic %}
+    <section class="panel" aria-label="每日知识">
+      <div class="panel-header">
+        <h2 class="panel-title">💡 今日知识</h2>
+      </div>
+      <p style="margin:0; font-size:14px; color:var(--text-secondary);">{{ briefing.knowledge_topic }}</p>
+    </section>
+    {% endif %}
+
+    {% if briefing.topics %}
+    <section class="panel" aria-label="主题标签">
+      <div class="panel-header">
+        <h2 class="panel-title">🏷️ 本期标签</h2>
+      </div>
+      <div class="card-tags">
+        {% for t in briefing.topics %}
+        <a class="tag-pill" href="/briefings?q={{ t | urlencode }}">#{{ t }}</a>
+        {% endfor %}
+      </div>
+    </section>
+    {% endif %}
+  </aside>
+</div>
+{% endblock %}
