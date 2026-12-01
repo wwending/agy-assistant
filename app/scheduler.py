@@ -13,14 +13,21 @@ from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Self, cast
+from typing import TYPE_CHECKING, Self, cast
 
 from pydantic import BaseModel, model_validator
 
 from app.agy_runner import AgyRunner, resolve_model_name
 from app.backends import ChatBackend, get_backend_name, is_backend_enabled
+from app.briefing_service import (
+    DAILY_BRIEFING_JOB_NAME,
+    DEFAULT_DAILY_BRIEFING_PROMPT,
+)
 from app.channels.base import extract_legacy_telegram_chat_id, normalize_session_key
 from app.config import Settings
+
+if TYPE_CHECKING:
+    from app.briefing_service import DailyBriefingService
 
 logger = logging.getLogger(__name__)
 
@@ -403,16 +410,19 @@ class ProactiveScheduler:
         poll_interval_seconds: float = 15.0,
         *,
         notify_session_callback: Callable[[str, str], Awaitable[None]] | None = None,
+        briefing_service: DailyBriefingService | None = None,
     ) -> None:
         self.settings = settings
         self.runner = runner
         self.notify_callback = notify_callback
         self.notify_session_callback = notify_session_callback
+        self.briefing_service = briefing_service
         self.poll_interval_seconds = max(0.5, float(poll_interval_seconds))
 
         self._db_lock = threading.RLock()
         self._db_initialized = False
         self._task: asyncio.Task[None] | None = None
+        self._retry_tasks: set[asyncio.Task[None]] = set()
 
     @property
     def db_path(self) -> Path:
@@ -524,35 +534,50 @@ class ProactiveScheduler:
         )
 
     def seed_default_jobs(self) -> list[ScheduledJob]:
-        """Seed default `morning-brief` and `nightly-memory-distill` jobs if absent."""
+        """Seed default Proactive Jobs (`morning-brief`, `nightly-memory-distill`, opt-in `daily-briefing`)."""
         self._ensure_db()
-        target_session_key = self.default_session_key
-        if target_session_key is None:
-            return []
-
         existing_names = {job.name for job in self.list_jobs()}
         seeded: list[ScheduledJob] = []
 
-        if "morning-brief" not in existing_names:
-            job = self._insert_job(
-                target_session_key=target_session_key,
-                name="morning-brief",
-                job_type="cron",
-                schedule_expr=self.settings.morning_brief_time,
-                prompt=DEFAULT_MORNING_BRIEF_PROMPT,
-                model=self.settings.agy_routine_model,
-                enabled=bool(self.settings.morning_brief_enabled),
-            )
-            seeded.append(job)
+        target_session_key = self.default_session_key
+        if target_session_key is not None:
+            if "morning-brief" not in existing_names:
+                job = self._insert_job(
+                    target_session_key=target_session_key,
+                    name="morning-brief",
+                    job_type="cron",
+                    schedule_expr=self.settings.morning_brief_time,
+                    prompt=DEFAULT_MORNING_BRIEF_PROMPT,
+                    model=self.settings.agy_routine_model,
+                    enabled=bool(self.settings.morning_brief_enabled),
+                )
+                seeded.append(job)
 
-        if "nightly-memory-distill" not in existing_names:
+            if "nightly-memory-distill" not in existing_names:
+                job = self._insert_job(
+                    target_session_key=target_session_key,
+                    name="nightly-memory-distill",
+                    job_type="cron",
+                    schedule_expr=self.settings.nightly_memory_time,
+                    prompt=DEFAULT_NIGHTLY_MEMORY_PROMPT,
+                    model=self.settings.agy_routine_model,
+                    enabled=True,
+                )
+                seeded.append(job)
+
+        briefing_target = self.settings.resolved_daily_briefing_target
+        if (
+            self.settings.daily_briefing_enabled
+            and briefing_target is not None
+            and DAILY_BRIEFING_JOB_NAME not in existing_names
+        ):
             job = self._insert_job(
-                target_session_key=target_session_key,
-                name="nightly-memory-distill",
+                target_session_key=briefing_target,
+                name=DAILY_BRIEFING_JOB_NAME,
                 job_type="cron",
-                schedule_expr=self.settings.nightly_memory_time,
-                prompt=DEFAULT_NIGHTLY_MEMORY_PROMPT,
-                model=self.settings.agy_routine_model,
+                schedule_expr=self.settings.daily_briefing_time,
+                prompt=DEFAULT_DAILY_BRIEFING_PROMPT,
+                model=self.settings.resolved_daily_briefing_model,
                 enabled=True,
             )
             seeded.append(job)
@@ -809,12 +834,30 @@ class ProactiveScheduler:
                 job.target_session_key, output
             )
 
+    def _schedule_briefing_retry(self, job: ScheduledJob, *, delay_seconds: float) -> None:
+        delay = max(0.0, float(delay_seconds))
+
+        async def _retry() -> None:
+            try:
+                if delay > 0:
+                    await asyncio.sleep(delay)
+                await self._execute_job(job, advance_schedule=False, allow_retry=False)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.exception("Daily Briefing retry failed for job %s: %s", job.id, exc)
+
+        task = asyncio.create_task(_retry(), name=f"daily-briefing-retry-{job.id}")
+        self._retry_tasks.add(task)
+        task.add_done_callback(self._retry_tasks.discard)
+
     async def _execute_job(
         self,
         job: ScheduledJob,
         *,
         advance_schedule: bool,
         now_utc: datetime | None = None,
+        allow_retry: bool = True,
     ) -> str:
         run_ts = _utc_now(now_utc)
         if advance_schedule:
@@ -830,6 +873,43 @@ class ProactiveScheduler:
                 get_backend_name(self.runner),
             )
             return ""
+
+        if job.name == DAILY_BRIEFING_JOB_NAME and self.briefing_service is not None:
+            gen = await self.briefing_service.generate_for_date(
+                target_session_key=job.target_session_key,
+                prompt=job.prompt,
+                model_override=job.model,
+                now_utc=run_ts,
+            )
+            if gen.status == "already_exists":
+                logger.info(
+                    "Skipping Daily Briefing proactive delivery for %s: edition already archived.",
+                    gen.date,
+                )
+                return ""
+            if gen.status == "failed":
+                if advance_schedule and allow_retry:
+                    delay = float(self.settings.daily_briefing_retry_delay_seconds)
+                    logger.warning(
+                        "Daily Briefing %s failed (%s); scheduling one automatic retry in %.0fs.",
+                        gen.date,
+                        gen.error,
+                        delay,
+                    )
+                    self._schedule_briefing_retry(job, delay_seconds=delay)
+                return ""
+            if gen.status == "disabled" or not gen.teaser:
+                return ""
+            try:
+                await self._notify_job(job, gen.teaser)
+            except Exception as exc:
+                logger.warning(
+                    "Proactive notification failed for job %s (session %s): %s",
+                    job.id,
+                    job.target_session_key,
+                    exc,
+                )
+            return gen.teaser
 
         result = await self.runner.run_turn(
             job.target_session_key,
@@ -923,7 +1003,17 @@ class ProactiveScheduler:
         self._task = asyncio.create_task(self._loop(), name="proactive-scheduler")
 
     async def stop(self) -> None:
-        """Gracefully cancel and await the background polling task."""
+        """Gracefully cancel and await the background polling and retry tasks."""
+        retry_tasks = list(self._retry_tasks)
+        self._retry_tasks.clear()
+        for retry_task in retry_tasks:
+            retry_task.cancel()
+        for retry_task in retry_tasks:
+            try:
+                await retry_task
+            except asyncio.CancelledError:
+                pass
+
         task = self._task
         self._task = None
         if task is None:

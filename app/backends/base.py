@@ -65,6 +65,7 @@ class ChatBackend(Protocol):
         force_deep: bool = False,
         stateless: bool = False,
         disable_slash_commands: bool = False,
+        timeout_seconds: int | None = None,
         on_event: Callable[[AgyStreamEvent], Awaitable[None]] | None = None,
     ) -> AgyTurnResult: ...
 

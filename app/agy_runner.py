@@ -625,8 +625,14 @@ class AgyRunner:
         conversation_id: str | None,
         disable_slash_commands: bool,
         compact_prompt: str | None = None,
+        timeout_seconds: int | None = None,
     ) -> list[str]:
         """Build the raw `agy` CLI command list (before `runuser` wrapping)."""
+        effective_timeout = (
+            max(5, int(timeout_seconds))
+            if timeout_seconds is not None
+            else int(self.settings.agy_turn_timeout_seconds)
+        )
         cmd: list[str] = [self.settings.agy_bin]
         if compact_prompt is not None:
             if conversation_id:
@@ -642,7 +648,7 @@ class AgyRunner:
                 "--model",
                 model,
                 "--print-timeout",
-                f"{self.settings.agy_turn_timeout_seconds}s",
+                f"{effective_timeout}s",
             ]
         )
         if self.settings.agy_enable_sandbox and compact_prompt is None:
@@ -740,15 +746,22 @@ class AgyRunner:
         disable_slash_commands: bool,
         upgraded_to_deep: bool,
         compact_prompt: str | None = None,
+        timeout_seconds: int | None = None,
         on_event: Callable[[AgyStreamEvent], Awaitable[None]] | None = None,
     ) -> AgyTurnResult:
         started = time.monotonic()
+        effective_timeout = (
+            max(5, int(timeout_seconds))
+            if timeout_seconds is not None
+            else int(self.settings.agy_turn_timeout_seconds)
+        )
         env = build_sanitized_env(self.settings)
         raw_cmd = self._build_turn_command(
             model=model,
             conversation_id=conversation_id,
             disable_slash_commands=disable_slash_commands,
             compact_prompt=compact_prompt,
+            timeout_seconds=effective_timeout,
         )
         full_cmd = wrap_command_for_agy_user(raw_cmd, self.settings, env)
         workspace = self.settings.agy_workspace
@@ -894,7 +907,7 @@ class AgyRunner:
             await proc.wait()
 
         timed_out = False
-        hard_timeout = max(5, int(self.settings.agy_turn_timeout_seconds)) + 15
+        hard_timeout = max(5, effective_timeout) + 15
         try:
             await asyncio.wait_for(_stream_stdout(), timeout=hard_timeout)
         except TimeoutError:
@@ -927,7 +940,7 @@ class AgyRunner:
                 status="ERROR",
                 model=model,
                 duration_seconds=round(time.monotonic() - started, 3),
-                error=f"agy CLI timed out after {self.settings.agy_turn_timeout_seconds}s",
+                error=f"agy CLI timed out after {effective_timeout}s",
                 upgraded_to_deep=upgraded_to_deep,
             )
 
@@ -1032,6 +1045,7 @@ class AgyRunner:
         force_deep: bool = False,
         stateless: bool = False,
         disable_slash_commands: bool = False,
+        timeout_seconds: int | None = None,
         on_event: Callable[[AgyStreamEvent], Awaitable[None]] | None = None,
     ) -> AgyTurnResult:
         """Execute a single Assistant turn with per-chat lock & global RAM semaphore."""
@@ -1060,6 +1074,7 @@ class AgyRunner:
                         conversation_id=None,
                         disable_slash_commands=disable_slash_commands,
                         upgraded_to_deep=bool(force_deep and not model_override),
+                        timeout_seconds=timeout_seconds,
                         on_event=on_event,
                     )
                 finally:
@@ -1088,6 +1103,7 @@ class AgyRunner:
                         conversation_id=session.conversation_id,
                         disable_slash_commands=disable_slash_commands,
                         upgraded_to_deep=upgraded_to_deep,
+                        timeout_seconds=timeout_seconds,
                         on_event=on_event,
                     )
                 finally:

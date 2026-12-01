@@ -9,6 +9,7 @@
     "allow": [
       "mcp(wechat-kb/*)",
       "mcp(agy-scheduler/*)",
+      "mcp(daily-briefing/*)",
       "command(python3)",
       "command(ls)",
       "command(cat)",

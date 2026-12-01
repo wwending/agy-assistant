@@ -21,6 +21,7 @@ from app.backends import (
     get_backend_name,
     is_backend_enabled,
 )
+from app.briefings import BriefingStore, paginate_briefing_for_channel, shanghai_today_str
 from app.channels.base import (
     InboundMessage,
     OutboundMessage,
@@ -28,7 +29,7 @@ from app.channels.base import (
     split_message_chunks,
 )
 from app.channels.registry import ChannelRegistry
-from app.channels.router import parse_command
+from app.channels.router import AssistantRouter, parse_command
 from app.channels.telegram import TelegramChannel
 from app.config import Settings
 from app.enrichment_diagnostics import format_enrichment_error_for_chat
@@ -39,6 +40,7 @@ from app.service import ArticleService
 if TYPE_CHECKING:
     from app.agy_runner import AgyRunner, AgyStreamEvent, AgyTurnResult
     from app.backends.base import ChatBackend
+    from app.briefing_service import DailyBriefingService
     from app.scheduler import ProactiveScheduler, ScheduledJob
     from app.web_auth import WebAuthStore
 
@@ -78,6 +80,7 @@ KNOWN_BOT_COMMANDS: frozenset[str] = frozenset(
         "/model",
         "/deep",
         "/stop",
+        "/brief",
         "/jobs",
         "/weblogin",
     }
@@ -457,6 +460,8 @@ class TelegramBot:
         web_auth: WebAuthStore | None = None,
         plugin_manager: PluginManager | None = None,
         plugin_context: PluginContext | None = None,
+        briefing_store: BriefingStore | None = None,
+        briefing_service: DailyBriefingService | None = None,
     ) -> None:
         self.settings = settings
         self.service = service
@@ -466,6 +471,8 @@ class TelegramBot:
         self.web_auth = web_auth
         self.plugin_manager = plugin_manager
         self.plugin_context = plugin_context
+        self.briefing_store = briefing_store
+        self.briefing_service = briefing_service
         self._external_client = client
         self._client: httpx.AsyncClient | None = client
         self._poll_task: asyncio.Task[None] | None = None
@@ -1601,6 +1608,10 @@ class TelegramBot:
             await self._handle_weblogin_command(chat_id, user_msg_id)
             return
 
+        if cmd == "/brief":
+            await self._handle_brief_command(chat_id, user_msg_id, arg)
+            return
+
         if cmd == "/resume":
             await self._handle_resume_command(chat_id, user_msg_id, arg)
             return
@@ -1759,6 +1770,163 @@ class TelegramBot:
             reply_to_message_id=user_msg_id,
             disable_web_page_preview=True,
         )
+
+    async def _handle_brief_command(self, chat_id: int, user_msg_id: int, arg: str) -> None:
+        store = self.briefing_store or (
+            self.briefing_service.store if self.briefing_service is not None else None
+        )
+        if store is None:
+            await self.send_message(
+                chat_id,
+                "每日简报服务暂不可用。",
+                reply_to_message_id=user_msg_id,
+                parse_mode=None,
+            )
+            return
+
+        mode, target_date, page = AssistantRouter._parse_brief_args(arg)
+        if mode == "help":
+            usage = (
+                "用法：\n"
+                "• /brief · 查看今日深度简报全文\n"
+                "• /brief p2 · 查看今日简报第 2 页\n"
+                "• /brief YYYY-MM-DD · 查看指定日期简报\n"
+                "• /brief list · 查看最近 10 期简报目录\n"
+                "• /brief now · 手动触发生成今日简报（若今日已生成则直接返回）"
+            )
+            await self.send_message(
+                chat_id, usage, reply_to_message_id=user_msg_id, parse_mode=None
+            )
+            return
+
+        if mode == "list":
+            items = store.list_briefings(limit=10)
+            if not items:
+                await self.send_message(
+                    chat_id,
+                    "还没有已归档的每日简报。可以发送 /brief now 立即生成今日简报。",
+                    reply_to_message_id=user_msg_id,
+                    parse_mode=None,
+                )
+                return
+            lines = ["<b>📰 最近归档的每日深度简报</b>"]
+            for item in items:
+                url = f"{self.settings.normalized_base_url}/briefings/{item.date}"
+                topic_suffix = (
+                    f" · 知识：{html.escape(item.knowledge_topic)}" if item.knowledge_topic else ""
+                )
+                lines.append(
+                    f'• <a href="{html.escape(url, quote=True)}">{html.escape(item.date)}｜'
+                    f"{html.escape(item.title)}</a>（约 {item.reading_minutes} 分钟{topic_suffix}）"
+                )
+            await self.send_message(
+                chat_id,
+                "\n".join(lines),
+                reply_to_message_id=user_msg_id,
+                disable_web_page_preview=True,
+            )
+            return
+
+        today = shanghai_today_str()
+        if mode == "now":
+            existing = store.get_briefing(today)
+            if existing is not None:
+                await self.send_message(
+                    chat_id,
+                    f"今日深度简报（{today}）已经生成，每天仅保留一篇无需重复生成。\n\n{existing.teaser}",
+                    reply_to_message_id=user_msg_id,
+                    parse_mode=None,
+                )
+                return
+            service = self.briefing_service
+            if service is None:
+                await self.send_message(
+                    chat_id,
+                    "每日简报生成服务暂不可用。",
+                    reply_to_message_id=user_msg_id,
+                    parse_mode=None,
+                )
+                return
+            if self.agy_runner is not None and not is_backend_enabled(self.agy_runner):
+                await self.send_message(
+                    chat_id,
+                    DISABLED_CHAT_MESSAGE,
+                    reply_to_message_id=user_msg_id,
+                    parse_mode=None,
+                )
+                return
+            if service.is_generating(today):
+                await self.send_message(
+                    chat_id,
+                    f"今日深度简报（{today}）正在生成中，请稍候片刻再发 /brief 查看。",
+                    reply_to_message_id=user_msg_id,
+                    parse_mode=None,
+                )
+                return
+
+            await self.send_message(
+                chat_id,
+                f"⏳ 正在联网检索并撰写今日深度简报（{today}），预计需要 2–4 分钟，完成后会自动发给你导读。",
+                reply_to_message_id=user_msg_id,
+                parse_mode=None,
+            )
+            gen = await service.generate_for_date(
+                target_session_key=make_session_key("telegram", chat_id),
+                date=today,
+            )
+            if gen.status in {"generated", "generated_fallback_saved", "already_exists"}:
+                await self.send_message(
+                    chat_id, gen.teaser, reply_to_message_id=user_msg_id, parse_mode=None
+                )
+            elif gen.status == "disabled":
+                await self.send_message(
+                    chat_id, DISABLED_CHAT_MESSAGE, reply_to_message_id=user_msg_id, parse_mode=None
+                )
+            else:
+                await self.send_message(
+                    chat_id,
+                    f"今日深度简报（{today}）生成失败，请稍后重试 /brief now。"
+                    + (f"\n原因：{gen.error}" if gen.error else ""),
+                    reply_to_message_id=user_msg_id,
+                    parse_mode=None,
+                )
+            return
+
+        lookup_date = target_date or today
+        briefing = store.get_briefing(lookup_date)
+        if briefing is None:
+            latest = store.get_latest_briefing()
+            if target_date is None and latest is not None:
+                text = (
+                    f"今日深度简报（{today}）尚未生成。\n"
+                    f"可以发送 /brief now 立即生成，或发送 /brief {latest.date} 查看最近一期。"
+                )
+            elif target_date is None:
+                text = f"今日深度简报（{today}）尚未生成，可以发送 /brief now 立即生成。"
+            else:
+                text = f"未找到 {lookup_date} 的每日简报归档。可发送 /brief list 查看已有期数。"
+            await self.send_message(chat_id, text, reply_to_message_id=user_msg_id, parse_mode=None)
+            return
+
+        chunks, _resolved_page, _total_pages = paginate_briefing_for_channel(
+            briefing.body_markdown,
+            date=briefing.date,
+            title=briefing.title,
+            max_chunk_len=DEFAULT_CHUNK_LEN,
+            max_chunks_per_page=8,
+            allow_plain_urls=True,
+            supports_markdown=True,
+            page=page,
+        )
+        for idx, chunk in enumerate(chunks):
+            await self.send_message(
+                chat_id,
+                markdown_to_telegram_html(chunk),
+                reply_to_message_id=user_msg_id if idx == 0 else None,
+                parse_mode="HTML",
+                fallback_plain_text=chunk,
+                disable_web_page_preview=True,
+            )
 
     async def _handle_status_command(self, chat_id: int, user_msg_id: int) -> None:
         accounts = self.storage.list_official_accounts()
