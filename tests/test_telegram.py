@@ -71,7 +71,7 @@ def _make_tg_env(
         annotation_window_minutes=10,
         agy_chat_model="gemini-4-neon-medium",
         agy_deep_model="gemini-4-neon-high",
-        agy_routine_model="gemini-3.8-flash-medium",
+        agy_routine_model="gemini-4-hydrogen-xhigh",
     )
     storage = ArticleStorage(data_dir)
     storage.init_db()
@@ -800,7 +800,7 @@ async def test_telegram_assistant_commands_and_inline_callbacks(tmp_path: Path) 
         assert recorded[-1]["prompt"] == "/compact 保留架构讨论结论"
         assert "已完成压缩整理" in api_calls[-1][1]["text"]
 
-        # 3. `/model` (no arg -> inline keyboard), `/model flash`, and `model:neon-high` callback
+        # 3. `/model` (no arg -> inline keyboard), `/model hydrogen`, and `model:neon-high` callback
         await bot.handle_update(
             {
                 "update_id": 203,
@@ -814,7 +814,9 @@ async def test_telegram_assistant_commands_and_inline_callbacks(tmp_path: Path) 
         )
         model_kb = api_calls[-1][1]["reply_markup"]["inline_keyboard"]
         flat_cbs = [btn["callback_data"] for row in model_kb for btn in row]
-        assert {"model:neon-med", "model:neon-high", "model:flash", "model:reset"} <= set(flat_cbs)
+        assert {"model:neon-med", "model:neon-high", "model:hydrogen", "model:reset"} <= set(
+            flat_cbs
+        )
 
         await bot.handle_update(
             {
@@ -823,11 +825,11 @@ async def test_telegram_assistant_commands_and_inline_callbacks(tmp_path: Path) 
                     "message_id": 2004,
                     "from": {"id": 777001},
                     "chat": {"id": 777001},
-                    "text": "/model flash",
+                    "text": "/model hydrogen",
                 },
             }
         )
-        assert runner.get_session(777001).active_model == "gemini-3.8-flash-medium"
+        assert runner.get_session(777001).active_model == "gemini-4-hydrogen-xhigh"
 
         await bot.handle_update(
             {

@@ -113,7 +113,7 @@ SCHEDULER_MCP_TOOLS: list[dict[str, Any]] = [
                 },
                 "model": {
                     "type": "string",
-                    "description": "Optional model override or alias (defaults to routine flash model).",
+                    "description": "Optional model override or alias (defaults to routine model).",
                 },
                 "chat_id": {
                     "type": "integer",

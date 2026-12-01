@@ -744,7 +744,7 @@ assert schema_data["additionalProperties"] is False
 assert "-p" not in args
 assert "--output-format" in args and args[args.index("--output-format") + 1] == "json"
 assert "--disable-slash-commands" in args
-assert "--model" in args and args[args.index("--model") + 1] == "gemini-3.8-flash-medium"
+assert "--model" in args and args[args.index("--model") + 1] == "gemini-4-hydrogen-xhigh"
 session = Path.cwd()
 settings_path = Path(args[args.index("--settings") + 1])
 assert settings_path == session / "settings.json"
@@ -811,7 +811,7 @@ print(json.dumps({"status": "SUCCESS", "response": json.dumps(inner, ensure_asci
         data_dir=tmp_path / "data",
         agy_bin=sys.executable,
         agy_user="",
-        agy_routine_model="gemini-3.8-flash-medium",
+        agy_routine_model="gemini-4-hydrogen-xhigh",
         http_proxy="http://127.0.0.1:7890",
         agy_turn_timeout_seconds=30,
     )

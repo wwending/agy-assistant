@@ -71,7 +71,7 @@ async def test_scheduler_persistence_due_execution_heartbeat_suppression_and_del
         data_dir=tmp_path / "data",
         allowed_telegram_user_ids="777001",
         agy_user="",
-        agy_routine_model="gemini-3.8-flash-medium",
+        agy_routine_model="gemini-4-hydrogen-xhigh",
         morning_brief_time="08:30",
         nightly_memory_time="23:45",
     )
@@ -166,7 +166,7 @@ async def test_scheduler_persistence_due_execution_heartbeat_suppression_and_del
 
     # Proactive jobs ran statelessly and used routine model without polluting main chat session!
     assert all(c["conversation_id"] is None for c in runner_calls)
-    assert all(c["model"] == "gemini-3.8-flash-medium" for c in runner_calls)
+    assert all(c["model"] == "gemini-4-hydrogen-xhigh" for c in runner_calls)
     assert runner.get_session(777001).conversation_id == main_conv_before
 
     # Toggle and delete operations
@@ -347,13 +347,13 @@ def test_scheduler_mcp_protocol_and_all_four_tools(tmp_path: Path) -> None:
             "name": "周一三五晚间复盘",
             "schedule": "mon,wed,fri 21:00",
             "prompt": "回顾今天学习与项目进展",
-            "model": "flash",
+            "model": "hydrogen",
         },
     )
     assert is_err is False
     assert isinstance(rec, dict)
     assert rec["job"]["job_type"] == "cron"
-    assert rec["job"]["model"] == "gemini-3.8-flash-medium"
+    assert rec["job"]["model"] == "gemini-4-hydrogen-xhigh"
     rec_id = rec["job"]["id"]
 
     # Tool 3: list_scheduled_jobs
