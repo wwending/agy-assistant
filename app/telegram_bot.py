@@ -1480,7 +1480,7 @@ class TelegramBot:
                     "<b>快捷切换选项</b>：\n"
                     "• <code>/model neon-med</code> → <code>gemini-4-neon-medium</code>（默认主力）\n"
                     "• <code>/model neon-high</code> → <code>gemini-4-neon-high</code>（深度思考）\n"
-                    "• <code>/model flash</code> → <code>gemini-3.8-flash-medium</code>（快速轻量化）\n"
+                    "• <code>/model hydrogen</code> → <code>gemini-4-hydrogen-xhigh</code>（日常/后台整理）\n"
                     "• <code>/model reset</code> → 恢复默认模型"
                 )
                 keyboard = {
@@ -1488,7 +1488,7 @@ class TelegramBot:
                         [
                             {"text": "neon-med", "callback_data": "model:neon-med"},
                             {"text": "neon-high", "callback_data": "model:neon-high"},
-                            {"text": "flash", "callback_data": "model:flash"},
+                            {"text": "hydrogen", "callback_data": "model:hydrogen"},
                         ],
                         [
                             {"text": "恢复默认 (reset)", "callback_data": "model:reset"},

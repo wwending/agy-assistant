@@ -53,7 +53,7 @@ class Settings(BaseSettings):
     agy_workspace: Path = Path("/home/assistant/agy")
     agy_chat_model: str = "gemini-4-neon-medium"
     agy_deep_model: str = "gemini-4-neon-high"
-    agy_routine_model: str = "gemini-3.8-flash-medium"
+    agy_routine_model: str = "gemini-4-hydrogen-xhigh"
     agy_turn_timeout_seconds: int = 300
     agy_compact_token_threshold: int = 80000
     agy_enable_sandbox: bool = True

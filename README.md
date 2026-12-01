@@ -20,7 +20,7 @@ A self-hosted **24/7 Personal AI Assistant & WeChat Article Knowledge Base** dep
 4. **Model Tiering & Auto-Compaction (when using `agy`)**
    - Default interactive chat: `gemini-4-neon-medium`
    - On-demand deep reasoning (`/deep`, `/model neon-high`, or explicit trigger phrases): `gemini-4-neon-high`
-   - Background Enrichment, scheduled **Proactive Jobs**, and `/compact`: `gemini-3.8-flash-medium`
+   - Background Enrichment, scheduled **Proactive Jobs**, and `/compact`: `gemini-4-hydrogen-xhigh`
    - Automatic headless `/compact` when session input tokens cross `AGY_COMPACT_TOKEN_THRESHOLD` (default `80000`).
 5. **SQLite-Persisted Proactive Jobs & Local MCP**
    - Built-in scheduler supporting one-shot reminders (`once`) and daily/weekly/5-field cron schedules (`Asia/Shanghai`), seeded with `morning-brief` (`08:30`) and `nightly-memory-distill` (`23:45`), plus `HEARTBEAT_OK` silent suppression.
@@ -154,7 +154,7 @@ Send `/ping` from an authorized chat to try the built-in `example_ping` Plugin. 
 | `/ping` | Reply with the current Channel and local handler latency (`example_ping` Plugin) |
 | `/weblogin` | Issue a 5-minute single-use Web UI login token for passwordless recovery |
 | `/compact [note]` | Manually compact the active conversation context |
-| `/model [alias\|reset]` | Inspect or switch active model (`neon-med`, `neon-high`, `flash`, `reset`) |
+| `/model [alias\|reset]` | Inspect or switch active model (`neon-med`, `neon-high`, `hydrogen`, `reset`) |
 | `/deep <prompt>` | Force `gemini-4-neon-high` for a single turn |
 | `/stop` | Interrupt an in-flight assistant reply |
 | `/jobs` | View, pause/resume, run now, or delete **Proactive Jobs** |

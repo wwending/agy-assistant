@@ -166,7 +166,9 @@ def test_should_upgrade_to_deep_and_model_aliases() -> None:
     assert resolve_model_name("reset", default) == default
     assert resolve_model_name("neon-med", default) == "gemini-4-neon-medium"
     assert resolve_model_name("neon-high", default) == "gemini-4-neon-high"
-    assert resolve_model_name("flash", default) == "gemini-3.8-flash-medium"
+    assert resolve_model_name("hydrogen", default) == "gemini-4-hydrogen-xhigh"
+    assert resolve_model_name("hydrogen-medium", default) == "gemini-4-hydrogen-medium"
+    assert resolve_model_name("flash", default) == "gemini-4-hydrogen-xhigh"
     assert resolve_model_name("carbon", default) == "gemini-4-carbon-medium"
     assert resolve_model_name("sonnet", default) == "claude-sonnet-5-5-medium"
     assert resolve_model_name("opus", default) == "claude-opus-5-5-medium"
@@ -182,7 +184,7 @@ async def test_agy_runner_stream_persistence_reset_model_switch_and_deep_upgrade
         agy_user="",
         agy_chat_model="gemini-4-neon-medium",
         agy_deep_model="gemini-4-neon-high",
-        agy_routine_model="gemini-3.8-flash-medium",
+        agy_routine_model="gemini-4-hydrogen-xhigh",
         agy_compact_token_threshold=80000,
     )
     calls: list[dict[str, Any]] = []
@@ -283,10 +285,10 @@ async def test_agy_runner_stream_persistence_reset_model_switch_and_deep_upgrade
     assert calls[2]["model"] == "gemini-4-neon-high"
 
     # Turn 4: `/model` switch with alias persists for subsequent turns
-    switched = runner2.set_model(777001, "flash")
-    assert switched == "gemini-3.8-flash-medium"
+    switched = runner2.set_model(777001, "hydrogen")
+    assert switched == "gemini-4-hydrogen-xhigh"
     r4 = await runner2.run_turn(777001, "普通消息")
-    assert r4.model == "gemini-3.8-flash-medium"
+    assert r4.model == "gemini-4-hydrogen-xhigh"
     assert r4.upgraded_to_deep is False
 
     # Reset model back to default
@@ -343,7 +345,7 @@ async def test_agy_runner_auto_compaction_triggers_at_threshold(tmp_path: Path) 
         data_dir=tmp_path / "data",
         agy_user="",
         agy_chat_model="gemini-4-neon-medium",
-        agy_routine_model="gemini-3.8-flash-medium",
+        agy_routine_model="gemini-4-hydrogen-xhigh",
         agy_compact_token_threshold=80000,
     )
     recorded_calls: list[dict[str, Any]] = []
@@ -396,7 +398,7 @@ async def test_agy_runner_auto_compaction_triggers_at_threshold(tmp_path: Path) 
     # Verify auto-compaction fired immediately as call #2
     assert len(recorded_calls) == 2
     compact_call = recorded_calls[1]
-    assert compact_call["model"] == "gemini-3.8-flash-medium"
+    assert compact_call["model"] == "gemini-4-hydrogen-xhigh"
     assert compact_call["conversation_id"] == "conv-heavy"
     assert compact_call["prompt"].startswith("/compact")
     assert "-r" in compact_call["cmd"]

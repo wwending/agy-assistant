@@ -476,7 +476,7 @@ class AgyEnricher:
         self, schema_path: Path, timeout_seconds: int, *, settings_path: Path | None = None
     ) -> list[str]:
         """Build the raw `agy` CLI command list (prompt is piped cleanly via stdin)."""
-        model = (self.settings.agy_routine_model or "gemini-3.8-flash-medium").strip()
+        model = (self.settings.agy_routine_model or "gemini-4-hydrogen-xhigh").strip()
         command = [
             self.settings.agy_bin,
             "--json-schema",
