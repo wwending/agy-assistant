@@ -79,7 +79,7 @@ def test_prompt_uses_inline_markdown_and_forbids_tools_and_file_reads() -> None:
         article.source_type,
         "SQLite",
         "仅从标准输入（stdin）内联提供的文章 Markdown",
-        "严禁调用任何工具或 MCP 服务器",
+        "除内置 `finish` 工具外，严禁调用任何其他工具或 MCP 服务器",
         "严禁执行 Shell 命令",
         "严禁读取本地文件或访问 `/media/...` 图片链接",
         "严禁读取 `schema.json`",
@@ -215,6 +215,21 @@ async def test_agy_enricher_unwraps_agy_json_envelope_and_handles_envelope_error
 
     res3 = await AgyEnricher(settings, runner=envelope_dict_runner).enrich(article)
     assert res3.topic == "AI工程"
+
+    # 3b. Envelope with `structured_output` takes precedence even when `response` has duplicated JSON
+    async def envelope_structured_with_duplicated_response(prompt: str) -> dict:
+        dup = json.dumps(inner_payload, ensure_ascii=False)
+        return {
+            "status": "SUCCESS",
+            "response": f"{dup}\n\n{dup}\n",
+            "structured_output": inner_payload,
+        }
+
+    res3b = await AgyEnricher(settings, runner=envelope_structured_with_duplicated_response).enrich(
+        article
+    )
+    assert res3b.summary == inner_payload["summary"]
+    assert res3b.topic == "AI工程"
 
     # 4. Envelope reporting ERROR status must raise EnrichmentError
     async def envelope_error_runner(prompt: str) -> str:

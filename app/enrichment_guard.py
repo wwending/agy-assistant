@@ -9,6 +9,7 @@ import sys
 from pathlib import Path, PureWindowsPath
 from typing import Any
 
+STRUCTURED_OUTPUT_TOOLS = {"finish"}
 READ_ONLY_FILE_TOOLS = {
     "read_file",
     "readfile",
@@ -128,10 +129,14 @@ def evaluate(payload: dict[str, Any], sandbox_root: Path | None = None) -> tuple
 
     name = tool_call.get("name")
     tool = name.strip().lower() if isinstance(name, str) else ""
+    args = tool_call.get("args")
+    if tool in STRUCTURED_OUTPUT_TOOLS:
+        if not isinstance(args, dict):
+            return "deny", "Expected a structured output arguments object."
+        return "allow", ""
     if tool not in READ_ONLY_FILE_TOOLS and tool not in WRITE_FILE_TOOLS:
         return "deny", "Tool is outside the Enrichment file allowlist."
 
-    args = tool_call.get("args")
     if not isinstance(args, dict):
         return "deny", "Expected a file tool arguments object."
 

@@ -120,6 +120,25 @@ def test_denies_link_escape_with_existing_or_missing_child(tmp_path: Path) -> No
             assert enrichment_guard.evaluate(_call(tool, {"Path": path}), tmp_path)[0] == "deny"
 
 
+@pytest.mark.parametrize("tool", ["finish", "Finish", " FINISH "])
+def test_allows_builtin_finish_structured_output_tool(tmp_path: Path, tool: str) -> None:
+    args = {
+        "summary": "文章摘要",
+        "key_takeaways": ["要点 1"],
+        "tags": ["AI工程"],
+        "reuse_contexts": ["复盘参考"],
+        "topic": "AI工程",
+    }
+    assert enrichment_guard.evaluate(_call(tool, args), tmp_path) == ("allow", "")
+
+
+@pytest.mark.parametrize("args", [None, [], "invalid", 123])
+def test_denies_finish_tool_with_non_object_args(tmp_path: Path, args: Any) -> None:
+    decision, reason = enrichment_guard.evaluate(_call("finish", args), tmp_path)
+    assert decision == "deny"
+    assert reason
+
+
 @pytest.mark.parametrize(
     "tool", ["run_command", "read_url", "execute_url", "mcp_wechat_kb", "browser_open", "unknown"]
 )
