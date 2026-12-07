@@ -1,10 +1,14 @@
 from __future__ import annotations
 
 import json
+import sqlite3
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from app.agy_runner import AgyRunner
@@ -17,6 +21,7 @@ from app.scheduler import (
     compute_next_run,
     should_suppress_proactive_output,
 )
+from app.scheduler_mcp import create_scheduler_mcp_router
 from app.scraper import ArticleScraper
 from app.service import ArticleService
 from app.storage import ArticleStorage
@@ -375,3 +380,201 @@ def test_scheduler_mcp_protocol_and_all_four_tools(tmp_path: Path) -> None:
     is_err, err_text = call_tool(8, "delete_scheduled_job", {"job_id": "job_nonexistent"})
     assert is_err is True
     assert "not found" in str(err_text).lower()
+
+
+async def test_multi_target_migration_seeding_execution_and_mcp(tmp_path: Path) -> None:
+    db_path = tmp_path / "data" / "assistant.sqlite3"
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        conn.execute(
+            """
+            CREATE TABLE proactive_jobs (
+                id TEXT PRIMARY KEY,
+                chat_id INTEGER NOT NULL DEFAULT 0,
+                target_session_key TEXT NOT NULL DEFAULT '',
+                name TEXT NOT NULL,
+                job_type TEXT NOT NULL,
+                schedule_expr TEXT NOT NULL,
+                prompt TEXT NOT NULL,
+                model TEXT NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                next_run_at TEXT,
+                last_run_at TEXT,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO proactive_jobs
+            (id, chat_id, target_session_key, name, job_type, schedule_expr, prompt, model, enabled, next_run_at, last_run_at, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "job_legacy_morning",
+                777001,
+                "telegram:777001",
+                "morning-brief",
+                "cron",
+                "08:30",
+                "old prompt",
+                "gemini-4-hydrogen-xhigh",
+                1,
+                "2030-01-01T00:30:00+00:00",
+                None,
+                "2026-11-27T00:00:00+00:00",
+            ),
+        )
+
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        agy_user="",
+        allowed_telegram_user_ids="777001",
+        allowed_qq_user_openids="qq-openid-1",
+        mcp_bearer_token="test-token",
+    )
+
+    runner_calls = 0
+
+    async def fake_stream_runner(*, prompt: str, **_: Any):
+        nonlocal runner_calls
+        runner_calls += 1
+        return [
+            {
+                "event": "result",
+                "result": {
+                    "status": "SUCCESS",
+                    "conversation_id": f"conv-{runner_calls}",
+                    "response": f"早安：{prompt}",
+                    "usage": {"input_tokens": 10},
+                },
+            }
+        ]
+
+    runner = AgyRunner(settings, stream_runner=fake_stream_runner)
+    delivered: list[tuple[str, str]] = []
+
+    async def notify_session(session_key: str, text: str) -> None:
+        if session_key == "telegram:777001" and text.startswith("早安：dual"):
+            raise RuntimeError("transient telegram error")
+        delivered.append((session_key, text))
+
+    scheduler = ProactiveScheduler(settings, runner, notify_session_callback=notify_session)
+    scheduler.init_db()
+
+    # Legacy row migrates with delivery_targets = [target_session_key]
+    migrated = scheduler.get_job("job_legacy_morning")
+    assert migrated is not None
+    assert migrated.delivery_targets == ["telegram:777001"]
+
+    # Blank MORNING_BRIEF_TARGET_SESSION_KEYS does not overwrite existing job
+    assert scheduler.seed_default_jobs()  # seeds nightly-memory-distill only
+    assert scheduler.get_job("job_legacy_morning").delivery_targets == ["telegram:777001"]
+
+    # Configuring MORNING_BRIEF_TARGET_SESSION_KEYS syncs existing morning-brief targets
+    settings.morning_brief_target_session_keys = (
+        " telegram:777001 , qq:c2c:qq-openid-1 , TELEGRAM:777001 "
+    )
+    assert settings.resolved_morning_brief_targets == ["telegram:777001", "qq:c2c:qq-openid-1"]
+    assert scheduler.seed_default_jobs() == []
+    synced = scheduler.get_job("job_legacy_morning")
+    assert synced is not None
+    assert synced.target_session_key == "telegram:777001"
+    assert synced.delivery_targets == ["telegram:777001", "qq:c2c:qq-openid-1"]
+    assert [j.id for j in scheduler.list_jobs(target_session_key="qq:c2c:qq-openid-1")] == [
+        "job_legacy_morning"
+    ]
+
+    # update_job_targets rejects empty list and returns None for unknown job
+    with pytest.raises(ValueError, match="At least one delivery target"):
+        scheduler.update_job_targets("job_legacy_morning", [])
+    assert scheduler.update_job_targets("missing-id", ["telegram:777001"]) is None
+
+    # Multi-target job runs AI once and isolates per-target notify_session_callback failure
+    dual = scheduler.add_cron_job(
+        name="dual-job",
+        cron_expr="09:00",
+        prompt="dual run",
+        delivery_targets=["telegram:777001", "qq:c2c:qq-openid-1", "QQ:C2C:qq-openid-1"],
+    )
+    assert dual.target_session_key == "telegram:777001"
+    assert dual.delivery_targets == ["telegram:777001", "qq:c2c:qq-openid-1"]
+    out = await scheduler.run_job_now(dual.id)
+    assert out == "早安：dual run"
+    assert runner_calls == 1
+    assert delivered == [("qq:c2c:qq-openid-1", "早安：dual run")]
+
+    # Fresh DB seeds morning-brief with both targets when env var is configured
+    fresh_settings = Settings(
+        data_dir=tmp_path / "fresh",
+        agy_user="",
+        allowed_telegram_user_ids="777001",
+        allowed_qq_user_openids="qq-openid-1",
+        morning_brief_target_session_keys="telegram:777001,qq:c2c:qq-openid-1",
+    )
+    fresh_sched = ProactiveScheduler(fresh_settings, AgyRunner(fresh_settings))
+    fresh_seeded = {job.name: job for job in fresh_sched.seed_default_jobs()}
+    assert fresh_seeded["morning-brief"].delivery_targets == [
+        "telegram:777001",
+        "qq:c2c:qq-openid-1",
+    ]
+
+    # Scheduler MCP supports optional delivery_targets without altering the 4-tool surface
+    app = FastAPI()
+    app.include_router(create_scheduler_mcp_router(settings, scheduler))
+    with TestClient(app) as client:
+        headers = {"Authorization": "Bearer test-token"}
+
+        def mcp_call(tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+            resp = client.post(
+                "/mcp/scheduler",
+                headers=headers,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {"name": tool_name, "arguments": arguments},
+                },
+            )
+            assert resp.status_code == 200
+            return resp.json()["result"]
+
+        res_once = mcp_call(
+            "create_reminder",
+            {
+                "name": "双端提醒",
+                "prompt": "吃药",
+                "delay_minutes": 10,
+                "delivery_targets": ["telegram:777001", "qq:c2c:qq-openid-1"],
+            },
+        )
+        assert res_once["isError"] is False
+        once_job = json.loads(res_once["content"][0]["text"])["job"]
+        assert once_job["delivery_targets"] == ["telegram:777001", "qq:c2c:qq-openid-1"]
+
+        res_cron = mcp_call(
+            "create_recurring_job",
+            {
+                "name": "双端周报",
+                "schedule": "09:00",
+                "prompt": "周报",
+                "target_session_key": "qq:c2c:qq-openid-1",
+                "delivery_targets": ["telegram:777001"],
+            },
+        )
+        assert res_cron["isError"] is False
+        cron_job = json.loads(res_cron["content"][0]["text"])["job"]
+        assert cron_job["target_session_key"] == "qq:c2c:qq-openid-1"
+        assert cron_job["delivery_targets"] == ["qq:c2c:qq-openid-1", "telegram:777001"]
+
+        for bad_targets in ([], "telegram:777001", [""], [123]):
+            bad_res = mcp_call(
+                "create_reminder",
+                {
+                    "name": "bad",
+                    "prompt": "bad",
+                    "delay_minutes": 5,
+                    "delivery_targets": bad_targets,
+                },
+            )
+            assert bad_res["isError"] is True

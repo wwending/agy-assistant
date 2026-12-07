@@ -59,6 +59,7 @@ class Settings(BaseSettings):
     agy_enable_sandbox: bool = True
     morning_brief_enabled: bool = True
     morning_brief_time: str = "08:30"
+    morning_brief_target_session_keys: str = ""
     nightly_memory_time: str = "23:45"
 
     # Daily Briefing (long-form archive-first news/tech/knowledge edition, ADR-0011)
@@ -132,6 +133,30 @@ class Settings(BaseSettings):
         if explicit:
             return explicit
         return self.primary_qq_session_key or self.primary_telegram_session_key
+
+    @property
+    def resolved_morning_brief_targets(self) -> list[str]:
+        """Resolve Proactive Job delivery targets for Morning Check-in (`morning-brief`)."""
+        from app.channels.base import normalize_session_key, parse_session_key
+
+        raw = self.morning_brief_target_session_keys.strip()
+        if raw:
+            targets: list[str] = []
+            seen: set[tuple[str, str | None, str]] = set()
+            for part in raw.split(","):
+                token = part.strip()
+                if not token:
+                    continue
+                normalized = normalize_session_key(token)
+                channel, scope, target = parse_session_key(normalized)
+                canon = (channel.strip().lower(), scope.strip().lower() if scope else None, target)
+                if canon not in seen:
+                    seen.add(canon)
+                    targets.append(normalized)
+            return targets
+
+        default_target = self.primary_telegram_session_key or self.primary_qq_session_key
+        return [default_target] if default_target is not None else []
 
     @property
     def resolved_daily_briefing_model(self) -> str:

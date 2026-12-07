@@ -158,7 +158,11 @@ def create_app(
         on_channel_changed=_on_qq_channel_changed,
     )
 
-    if sched.notify_session_callback is None and sched.notify_callback is None:
+    if (
+        sched.notify_session_callback is None
+        and sched.notify_callback is None
+        and sched.notify_targets_callback is None
+    ):
 
         async def notify_session(session_key: str, text: str) -> None:
             channel, _, _ = parse_session_key(session_key)
@@ -171,7 +175,20 @@ def create_app(
             if not delivered:
                 logger.warning("Could not deliver proactive notification to %s", target_key)
 
+        async def notify_targets(session_keys: list[str], text: str) -> None:
+            has_telegram = any(
+                parse_session_key(key)[0].strip().lower() == "telegram" for key in session_keys
+            )
+            fallback_session_key = None if has_telegram else cfg.primary_telegram_session_key
+            result = await channel_registry.send_proactive_many(
+                session_keys, text, fallback_session_key=fallback_session_key
+            )
+            for failed_key in result.failed:
+                if result.fallback_delivered is None or len(session_keys) > 1:
+                    logger.warning("Could not deliver proactive notification to %s", failed_key)
+
         sched.notify_session_callback = notify_session
+        sched.notify_targets_callback = notify_targets
     svc.add_on_enriched_callback(telegram_bot.on_enriched)
     svc.add_on_enriched_callback(router.on_enriched)
 

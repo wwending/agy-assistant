@@ -440,12 +440,17 @@ class AssistantRouter:
             return "调度器暂不可用。"
         lines = []
         for job in self.scheduler.list_jobs():
-            target = getattr(job, "target_session_key", None)
-            legacy_chat_id = getattr(job, "chat_id", None)
-            if target is None and isinstance(legacy_chat_id, int):
-                target = normalize_session_key(legacy_chat_id)
+            raw_targets = getattr(job, "delivery_targets", None)
+            if isinstance(raw_targets, (list, tuple)) and raw_targets:
+                target_label = ", ".join(str(t) for t in raw_targets if str(t).strip())
+            else:
+                target = getattr(job, "target_session_key", None)
+                legacy_chat_id = getattr(job, "chat_id", None)
+                if target is None and isinstance(legacy_chat_id, int):
+                    target = normalize_session_key(legacy_chat_id)
+                target_label = target or "未指定目标"
             state = "启用" if job.enabled else "停用"
-            lines.append(f"• {job.name} · {state} · {job.schedule_expr} · {target or '未指定目标'}")
+            lines.append(f"• {job.name} · {state} · {job.schedule_expr} · {target_label}")
         return "\n".join(lines) or "暂无主动任务。"
 
     def _article_web_url(self, article_id: str) -> str:

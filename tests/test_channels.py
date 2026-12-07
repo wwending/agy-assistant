@@ -705,3 +705,71 @@ async def test_router_on_enriched_ignores_untracked_and_reports_failure(service,
         "preview=",
     ):
         assert diagnostic not in channel.sent[1].text
+
+
+async def test_registry_send_proactive_many_and_router_jobs_multi_target():
+    tg_calls: list[tuple[str, str]] = []
+    qq_calls: list[tuple[str, str]] = []
+
+    class MultiChannel(RecordingChannel):
+        def __init__(self, name: str, *, allows_plain_urls: bool, result: bool = True):
+            super().__init__(
+                name=name,
+                capabilities=ChannelCapabilities(
+                    allows_plain_urls=allows_plain_urls,
+                    supports_proactive_push=True,
+                ),
+            )
+            self._result = result
+
+        async def send_proactive(self, session_key: str, text: str) -> bool:
+            if self.name == "telegram":
+                tg_calls.append((session_key, text))
+            else:
+                qq_calls.append((session_key, text))
+            return self._result
+
+    registry = ChannelRegistry()
+    tg = MultiChannel("telegram", allows_plain_urls=True, result=True)
+    qq = MultiChannel("qq", allows_plain_urls=False, result=True)
+    registry.register(tg)
+    registry.register(qq)
+
+    res = await registry.send_proactive_many(
+        ["telegram:42", "qq:c2c:person", "TELEGRAM:42"],
+        "Check https://example.com/news",
+        fallback_session_key="telegram:42",
+    )
+    assert res.delivered == ["telegram:42", "qq:c2c:person"]
+    assert res.failed == []
+    assert res.fallback_delivered is None
+    assert tg_calls == [("telegram:42", "Check https://example.com/news")]
+    assert qq_calls == [("qq:c2c:person", "Check example[.]com/news")]
+
+    # All non-Telegram targets fail -> single fallback to primary Telegram
+    qq_fail = MultiChannel("qq", allows_plain_urls=False, result=False)
+    registry2 = ChannelRegistry()
+    registry2.register(tg)
+    registry2.register(qq_fail)
+    tg_calls.clear()
+    res2 = await registry2.send_proactive_many(
+        ["qq:c2c:person1", "qq:c2c:person2"],
+        "Morning check-in",
+        fallback_session_key="telegram:42",
+    )
+    assert res2.delivered == []
+    assert res2.failed == ["qq:c2c:person1", "qq:c2c:person2"]
+    assert res2.fallback_delivered == "telegram:42"
+    assert tg_calls == [("telegram:42", "[Fallback from qq] Morning check-in")]
+
+    # `/jobs` displays multi-target lists cleanly
+    multi_job = Mock(
+        enabled=True,
+        target_session_key="telegram:42",
+        delivery_targets=["telegram:42", "qq:c2c:person"],
+        schedule_expr="08:30",
+    )
+    multi_job.name = "morning-brief"
+    router, _ = build_router(scheduler=Mock(list_jobs=Mock(return_value=[multi_job])))
+    jobs_reply = (await router.handle_message(inbound("/jobs")))[0].text
+    assert "telegram:42, qq:c2c:person" in jobs_reply
