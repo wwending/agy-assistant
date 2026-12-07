@@ -1,12 +1,28 @@
-"""Channel lifecycle and single-target proactive delivery."""
+"""Channel lifecycle and single/multi-target proactive delivery."""
 
 from __future__ import annotations
 
 import logging
+from collections.abc import Sequence
+from dataclasses import dataclass
 
 from .base import Channel, normalize_session_key, parse_session_key, sanitize_outbound_urls
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class ProactiveDeliveryResult:
+    """Outcome summary for delivering a Proactive Job across one or more target sessions."""
+
+    delivered: list[str]
+    failed: list[str]
+    fallback_delivered: str | None = None
+
+
+def _canonical_target(session_key: str) -> tuple[str, str | None, str]:
+    name, scope, target = parse_session_key(session_key)
+    return (name.strip().lower(), scope.strip().lower() if scope else None, target)
 
 
 class ChannelRegistry:
@@ -79,3 +95,46 @@ class ChannelRegistry:
                 if await self._try_proactive(name, fallback_key, fallback_text):
                     return True, fallback_key
         return False, primary_key
+
+    async def send_proactive_many(
+        self,
+        session_keys: Sequence[str],
+        text: str,
+        *,
+        fallback_session_key: str | None = None,
+    ) -> ProactiveDeliveryResult:
+        """Deliver identical proactive output to explicit targets, falling back only if all fail."""
+        targets: list[str] = []
+        seen: set[tuple[str, str | None, str]] = set()
+        for raw_key in session_keys:
+            normalized = normalize_session_key(raw_key)
+            canon = _canonical_target(normalized)
+            if canon not in seen:
+                seen.add(canon)
+                targets.append(normalized)
+
+        delivered: list[str] = []
+        failed: list[str] = []
+        for target_key in targets:
+            channel_name, _, _ = parse_session_key(target_key)
+            if await self._try_proactive(channel_name, target_key, text):
+                delivered.append(target_key)
+            else:
+                failed.append(target_key)
+
+        fallback_delivered: str | None = None
+        if not delivered and failed and fallback_session_key is not None:
+            fallback_key = normalize_session_key(fallback_session_key)
+            fallback_canon = _canonical_target(fallback_key)
+            if fallback_canon not in seen:
+                first_failed_channel = parse_session_key(failed[0])[0]
+                fb_name, _, _ = parse_session_key(fallback_key)
+                fallback_text = f"[Fallback from {first_failed_channel}] {text}"
+                if await self._try_proactive(fb_name, fallback_key, fallback_text):
+                    fallback_delivered = fallback_key
+
+        return ProactiveDeliveryResult(
+            delivered=delivered,
+            failed=failed,
+            fallback_delivered=fallback_delivered,
+        )

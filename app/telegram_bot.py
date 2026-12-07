@@ -1283,10 +1283,20 @@ class TelegramBot:
             status_icon = "✅" if job.enabled else "⏸"
             kind_label = "循环" if job.job_type == "cron" else "单次"
             next_local = _format_shanghai_time(job.next_run_at) if job.enabled else "已暂停"
+            raw_targets = getattr(job, "delivery_targets", None)
+            targets = (
+                [str(t) for t in raw_targets if str(t).strip()]
+                if isinstance(raw_targets, (list, tuple)) and raw_targets
+                else ([job.target_session_key] if getattr(job, "target_session_key", "") else [])
+            )
+            target_suffix = (
+                f" | 目标：<code>{html.escape(', '.join(targets))}</code>" if targets else ""
+            )
             lines.append(
                 f"\n{idx}. {status_icon} <b>{html.escape(job.name)}</b>"
                 f"（{kind_label} · <code>{html.escape(job.schedule_expr)}</code>）\n"
                 f"   下次触发：{html.escape(next_local)} | 模型：<code>{html.escape(job.model)}</code>"
+                f"{target_suffix}"
             )
             short_name = job.name if len(job.name) <= 12 else job.name[:11] + "…"
             toggle_label = f"⏸ 暂停 {short_name}" if job.enabled else f"▶️ 启用 {short_name}"
@@ -2262,6 +2272,7 @@ class TelegramBot:
                 elif (
                     self.scheduler.notify_callback is None
                     and self.scheduler.notify_session_callback is None
+                    and getattr(self.scheduler, "notify_targets_callback", None) is None
                 ):
                     await self.send_proactive_message(chat_id, cleaned)
 

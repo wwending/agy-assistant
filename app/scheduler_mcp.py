@@ -85,6 +85,11 @@ SCHEDULER_MCP_TOOLS: list[dict[str, Any]] = [
                     "type": "string",
                     "description": "Optional destination session key. Defaults to the originating session or primary allowed Telegram user.",
                 },
+                "delivery_targets": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional list of destination session keys to receive identical proactive output (e.g. ['telegram:123', 'qq:c2c:openid']).",
+                },
             },
             "required": ["name", "prompt"],
             "additionalProperties": False,
@@ -122,6 +127,11 @@ SCHEDULER_MCP_TOOLS: list[dict[str, Any]] = [
                 "target_session_key": {
                     "type": "string",
                     "description": "Optional destination session key. Defaults to the originating session or primary allowed Telegram user.",
+                },
+                "delivery_targets": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional list of destination session keys to receive identical proactive output (e.g. ['telegram:123', 'qq:c2c:openid']).",
                 },
             },
             "required": ["name", "schedule", "prompt"],
@@ -260,14 +270,40 @@ class SchedulerMCPHandler:
             return normalize_session_key(chat_id)
         return None
 
-    def _resolve_target_session_key(self, args: dict[str, Any]) -> str | None:
-        target = self._explicit_target_session_key(args)
-        if target is not None:
-            return target
+    @staticmethod
+    def _explicit_delivery_targets(args: dict[str, Any]) -> list[str] | None:
+        if "delivery_targets" not in args:
+            return None
+        raw = args["delivery_targets"]
+        if not isinstance(raw, list) or not raw:
+            raise ValueError("'delivery_targets' must be a non-empty list of session keys")
+        targets: list[str] = []
+        for item in raw:
+            if not isinstance(item, str) or not item.strip():
+                raise ValueError("'delivery_targets' entries must be non-empty strings")
+            targets.append(normalize_session_key(item))
+        return targets
+
+    def _resolve_target_and_targets(
+        self, args: dict[str, Any]
+    ) -> tuple[str | None, list[str] | None]:
+        explicit_primary = self._explicit_target_session_key(args)
+        explicit_targets = self._explicit_delivery_targets(args)
+        if explicit_primary is not None:
+            combined = (
+                [explicit_primary, *explicit_targets] if explicit_targets is not None else None
+            )
+            return explicit_primary, combined
+        if explicit_targets is not None:
+            return explicit_targets[0], explicit_targets
         active_session_key = self.scheduler.runner.active_session_key
         if isinstance(active_session_key, str) and active_session_key.strip():
-            return normalize_session_key(active_session_key)
-        return self.scheduler.default_session_key
+            return normalize_session_key(active_session_key), None
+        return self.scheduler.default_session_key, None
+
+    def _resolve_target_session_key(self, args: dict[str, Any]) -> str | None:
+        primary, _ = self._resolve_target_and_targets(args)
+        return primary
 
     def _call_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
         if name == "list_scheduled_jobs":
@@ -292,7 +328,7 @@ class SchedulerMCPHandler:
                 return _tool_error("'prompt' must be a non-empty string")
 
             try:
-                target_session_key = self._resolve_target_session_key(args)
+                target_session_key, delivery_targets = self._resolve_target_and_targets(args)
             except ValueError as exc:
                 return _tool_error(str(exc))
             if target_session_key is None:
@@ -320,6 +356,7 @@ class SchedulerMCPHandler:
             try:
                 job = self.scheduler.add_once_job(
                     target_session_key=target_session_key,
+                    delivery_targets=delivery_targets,
                     name=job_name.strip(),
                     run_at_iso=run_at_iso,
                     prompt=prompt.strip(),
@@ -345,7 +382,7 @@ class SchedulerMCPHandler:
                 return _tool_error("'model' must be a string")
 
             try:
-                target_session_key = self._resolve_target_session_key(args)
+                target_session_key, delivery_targets = self._resolve_target_and_targets(args)
             except ValueError as exc:
                 return _tool_error(str(exc))
             if target_session_key is None:
@@ -356,6 +393,7 @@ class SchedulerMCPHandler:
             try:
                 job = self.scheduler.add_cron_job(
                     target_session_key=target_session_key,
+                    delivery_targets=delivery_targets,
                     name=job_name.strip(),
                     cron_expr=schedule.strip(),
                     prompt=prompt.strip(),

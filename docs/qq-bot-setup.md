@@ -38,3 +38,4 @@
 - **群聊（可选 `.env` 配置）**：若确有需要，在 QQ 开放平台开放 `GROUP_AT_MESSAGE_CREATE`，在 `.env` 设置 `QQ_ALLOW_GROUP_CHAT=true` 并将 `group_openid` 填入 `ALLOWED_QQ_GROUP_OPENIDS`。群会话按群共享，私人助手建议保持默认单聊模式。
 - **外发链接与原生 Markdown**：可在 `/settings/qq` 或 `.env` 切换 `QQ_ALLOW_OUTBOUND_URLS`（默认关闭，自动将链接脱敏为 `example[.]com`）与 `QQ_ENABLE_MARKDOWN`（默认关闭，开启后使用 `msg_type=2` 原生渲染，失败时自动降级纯文本）。
 - **主动任务投递**：将主动任务目标设为 `qq:c2c:<用户 OpenID>`（或 `qq:group:<群 OpenID>`）。若 QQ 投递失败，系统会自动向 `ALLOWED_TELEGRAM_USER_IDS` 中的首个有效 Telegram 会话回退一次。
+- **双端同步推送（如早安问候 `morning-brief`）**：可在 `.env` 中设置 `MORNING_BRIEF_TARGET_SESSION_KEYS=telegram:<用户 ID>,qq:c2c:<用户 OpenID>`，让 `morning-brief` 每日生成一次后将同一份内容同步投递至 Telegram 与 QQ（当目标列表中已包含 Telegram 时，QQ 失败不会重复向 Telegram 发送回退消息）。请注意 QQ 官方机器人单聊主动推送受平台限频/月额度约束，建议结合 `daily-briefing`（每日 `06:00`）评估每日主动推送次数。

@@ -390,3 +390,82 @@ class Example(Plugin):
         "channel stopped",
         "plugin unloaded",
     ]
+
+
+@pytest.mark.parametrize(
+    ("tg_ok", "qq_ok", "expected_tg_calls", "expected_qq_calls", "expected_warning_target"),
+    [
+        (True, True, [(TELEGRAM, "morning output")], [(QQ, "morning output")], None),
+        (True, False, [(TELEGRAM, "morning output")], [(QQ, "morning output")], QQ),
+        (False, True, [(TELEGRAM, "morning output")], [(QQ, "morning output")], TELEGRAM),
+    ],
+)
+async def test_multi_target_job_delivers_once_per_target_without_duplicate_fallback(
+    settings,
+    caplog,
+    tg_ok,
+    qq_ok,
+    expected_tg_calls,
+    expected_qq_calls,
+    expected_warning_target,
+):
+    ai_calls = 0
+
+    def stream(*, prompt, **kwargs):
+        nonlocal ai_calls
+        ai_calls += 1
+        return [{"type": "result", "status": "success", "response": "morning output"}]
+
+    runner = agy_runner.AgyRunner(settings, stream_runner=stream)
+    state = create_app(settings=settings, agy_runner=runner).state
+
+    qq = create_autospec(Channel, instance=True)
+    qq.name = "qq"
+    qq.capabilities = ChannelCapabilities()
+    qq.send_proactive = AsyncMock(return_value=qq_ok)
+    state.channel_registry.register(qq)
+
+    tg_mock = AsyncMock(return_value=tg_ok)
+    state.telegram_channel.send_proactive = tg_mock
+
+    job = state.scheduler.add_cron_job(
+        name="morning-brief",
+        cron_expr="08:30",
+        prompt="generate morning brief",
+        delivery_targets=[TELEGRAM, QQ],
+    )
+
+    assert await state.scheduler.run_job_now(job.id) == "morning output"
+    assert ai_calls == 1
+    assert [tuple(call.args) for call in tg_mock.await_args_list] == expected_tg_calls
+    assert [tuple(call.args) for call in qq.send_proactive.await_args_list] == expected_qq_calls
+    if expected_warning_target is not None:
+        assert (
+            f"Could not deliver proactive notification to {expected_warning_target}"
+            in caplog.messages
+        )
+
+
+async def test_multi_qq_job_all_failed_falls_back_once_to_telegram(
+    settings, job_runner, monkeypatch
+):
+    state = create_app(settings=settings, agy_runner=job_runner).state
+    qq = create_autospec(Channel, instance=True)
+    qq.name = "qq"
+    qq.capabilities = ChannelCapabilities()
+    qq.send_proactive = AsyncMock(return_value=False)
+    state.channel_registry.register(qq)
+
+    telegram = AsyncMock(return_value=True)
+    monkeypatch.setattr(state.telegram_channel, "send_proactive", telegram)
+
+    job = state.scheduler.add_once_job(
+        name="dual qq",
+        run_at_iso=RUN_AT,
+        prompt="qq payload",
+        delivery_targets=[QQ, "qq:c2c:person2"],
+    )
+
+    assert await state.scheduler.run_job_now(job.id) == "qq payload"
+    assert qq.send_proactive.await_count == 2
+    telegram.assert_awaited_once_with(TELEGRAM, "[Fallback from qq] qq payload")

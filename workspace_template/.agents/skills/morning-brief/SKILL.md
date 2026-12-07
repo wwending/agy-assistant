@@ -17,7 +17,7 @@ Follow these steps in order when generating the morning briefing:
    - Do **not** fetch full article bodies unless needed; use titles, summaries, and tags only. Pick at most 1–2 highlights that connect to the user's current interests or active projects in `MEMORY.md`.
 3. **Check today's reminders and Proactive Jobs**:
    - Call `agy-scheduler.list_scheduled_jobs()` and identify any enabled reminders (`once`) or recurring jobs (`cron`) relevant for today (Asia/Shanghai time).
-4. **Draft the briefing (mobile-friendly Telegram Markdown)**:
+4. **Draft the briefing (mobile-friendly Markdown)**:
    - Keep total length concise (~350–700 Chinese characters) with clear short sections:
      - **早安问候**：一句自然温暖、不油腻的早安开场（结合星期几或昨晚日志上下文）。
      - **今日提醒与节奏**：列出今天的定时提醒或承接自昨日日志的小焦点（若无则轻盈带过，不强行编造待办清单）。
