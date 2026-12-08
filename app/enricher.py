@@ -347,13 +347,22 @@ async def _clean_agy_work_dir(work_dir: Path, settings: Settings, env: dict[str,
             )
 
 
-def _build_enrichment_settings() -> dict[str, Any]:
+def _build_enrichment_settings(session_dir: Path) -> dict[str, Any]:
+    root = session_dir.resolve()
+    schema_rule = (root / "schema.json").as_posix()
+    work_dir_rule = f"{(root / 'work').as_posix()}/"
+    agents_dir_rule = f"{(root / '.agents').as_posix()}/"
+    settings_rule = (root / "settings.json").as_posix()
     return {
         "agentMode": "accept-edits",
         "allowNonWorkspaceAccess": False,
         "enableTerminalSandbox": True,
         "permissions": {
-            "allow": ["read_file(schema.json)", "read_file(work/)", "write_file(work/)"],
+            "allow": [
+                f"read_file({schema_rule})",
+                f"read_file({work_dir_rule})",
+                f"write_file({work_dir_rule})",
+            ],
             "ask": [],
             "deny": [
                 "command(*)",
@@ -371,9 +380,9 @@ def _build_enrichment_settings() -> dict[str, Any]:
                 "write_file(/home/)",
                 "read_file(/proc/)",
                 "write_file(/proc/)",
-                "write_file(.agents/)",
-                "write_file(settings.json)",
-                "write_file(schema.json)",
+                f"write_file({agents_dir_rule})",
+                f"write_file({settings_rule})",
+                f"write_file({schema_rule})",
             ],
         },
     }
@@ -510,7 +519,7 @@ class AgyEnricher:
             )
             settings_path = tmp_path / "settings.json"
             settings_path.write_text(
-                json.dumps(_build_enrichment_settings(), indent=2), encoding="utf-8"
+                json.dumps(_build_enrichment_settings(tmp_path), indent=2), encoding="utf-8"
             )
 
             agents_dir = tmp_path / ".agents"

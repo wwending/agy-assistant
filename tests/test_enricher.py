@@ -745,22 +745,33 @@ assert "-p" not in args
 assert "--output-format" in args and args[args.index("--output-format") + 1] == "json"
 assert "--disable-slash-commands" in args
 assert "--model" in args and args[args.index("--model") + 1] == "gemini-4-hydrogen-xhigh"
-session = Path.cwd()
+session = Path.cwd().resolve()
 settings_path = Path(args[args.index("--settings") + 1])
-assert settings_path == session / "settings.json"
+assert settings_path.resolve() == session / "settings.json"
 settings = json.loads(settings_path.read_text(encoding="utf-8"))
 assert settings["agentMode"] == "accept-edits"
 assert settings["allowNonWorkspaceAccess"] is False
 assert settings["enableTerminalSandbox"] is True
 permissions = settings["permissions"]
-assert permissions["allow"] == ["read_file(schema.json)", "read_file(work/)", "write_file(work/)"]
+assert permissions["allow"] == [
+    f"read_file({(session / 'schema.json').as_posix()})",
+    f"read_file({(session / 'work').as_posix()}/)",
+    f"write_file({(session / 'work').as_posix()}/)",
+]
 assert permissions["ask"] == []
 assert permissions["deny"] == [
     "command(*)", "read_url(*)", "execute_url(*)", "mcp(*)", "unsandboxed(*)",
     *(f"{action}_file(/{directory}/)" for directory in ("root", "etc", "app", "home", "proc")
       for action in ("read", "write")),
-    "write_file(.agents/)", "write_file(settings.json)", "write_file(schema.json)",
+    f"write_file({(session / '.agents').as_posix()}/)",
+    f"write_file({(session / 'settings.json').as_posix()})",
+    f"write_file({(session / 'schema.json').as_posix()})",
 ]
+for list_name in ("allow", "ask", "deny"):
+    for rule in permissions[list_name]:
+        if rule.startswith(("read_file(", "write_file(")) and rule.endswith(")"):
+            target = rule.split("(", 1)[1][:-1]
+            assert target == "*" or target.startswith("/") or Path(target).is_absolute(), rule
 assert (session / "work").is_dir()
 hooks = json.loads((session / ".agents" / "hooks.json").read_text(encoding="utf-8"))
 group, = next(iter(hooks.values()))["PreToolUse"]

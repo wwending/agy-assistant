@@ -187,6 +187,8 @@ def test_docker_entrypoint_lf_endings_and_idempotency_guards() -> None:
     assert "mcp_config.json.template" in text
     assert "MCP_BEARER_TOKEN" in text
     assert "settings.json" in text
+    assert "/home/assistant/agy" in text
+    assert "/home/assistant/.gemini" in text
     assert 'git -C "$workspace_dir" init -q' in text
     assert 'chown -R "$ASSISTANT_USER:$ASSISTANT_USER"' in text
     assert text.rstrip().endswith('exec "$@"')

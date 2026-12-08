@@ -94,10 +94,43 @@ init_assistant_workspace() {
     cp -a "$OVERLAY_DIR/skills/." "$workspace_dir/.agents/skills/"
   fi
 
-  # Sync settings.json (mode 0600)
+  # Sync settings.json (mode 0600), rendering absolute sandbox rules for active paths
   local settings_target="$assistant_home/.gemini/antigravity-cli/settings.json"
   if [[ -f "$TEMPLATE_DIR/settings.json" ]]; then
-    install -m 0600 "$TEMPLATE_DIR/settings.json" "$settings_target"
+    if command -v python3 >/dev/null 2>&1; then
+      python3 - "$TEMPLATE_DIR/settings.json" "$settings_target" "${workspace_dir%/}" "${assistant_home%/}" <<'PY'
+import json
+import os
+import sys
+from pathlib import Path
+
+src_path = Path(sys.argv[1])
+dst_path = Path(sys.argv[2])
+workspace_dir = sys.argv[3]
+assistant_home = sys.argv[4]
+
+data = json.loads(src_path.read_text(encoding="utf-8"))
+perms = data.get("permissions")
+if isinstance(perms, dict):
+    for key in ("allow", "ask", "deny"):
+        rules = perms.get(key)
+        if isinstance(rules, list):
+            perms[key] = [
+                rule.replace("/home/assistant/agy", workspace_dir).replace(
+                    "/home/assistant/.gemini", f"{assistant_home}/.gemini"
+                )
+                if isinstance(rule, str)
+                else rule
+                for rule in rules
+            ]
+
+dst_path.parent.mkdir(parents=True, exist_ok=True)
+dst_path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+os.chmod(dst_path, 0o600)
+PY
+    else
+      install -m 0600 "$TEMPLATE_DIR/settings.json" "$settings_target"
+    fi
   fi
 
   # Render MCP config from MCP_BEARER_TOKEN environment variable (mode 0600); skip gracefully if unset
