@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import sqlite3
 from contextlib import closing
 from pathlib import Path
 from typing import Any
 
 import httpx
+import pytest
 
 from app.agy_runner import AgyRunner
 from app.config import Settings
@@ -1037,3 +1039,320 @@ async def test_telegram_notifies_user_with_retry_button_when_enrichment_fails(
         assert any(b.get("callback_data") == f"reenrich:{art.id}" for b in buttons)
     finally:
         await bot._client.aclose()  # type: ignore[union-attr]
+
+
+async def test_telegram_media_getfile_400_surfaces_real_error_without_retry(
+    tmp_path: Path,
+) -> None:
+    data_dir = tmp_path / "data"
+    workspace = tmp_path / "agy_workspace"
+    workspace.mkdir(parents=True, exist_ok=True)
+    settings = Settings(
+        data_dir=data_dir,
+        agy_workspace=workspace,
+        agy_user="",
+        telegram_bot_token="123456:SECRET_TG_TOKEN",
+        allowed_telegram_user_ids="777001",
+    )
+    storage = ArticleStorage(data_dir)
+    storage.init_db()
+    service = ArticleService(
+        settings=settings,
+        storage=storage,
+        scraper=FakeTgScraper(data_dir),
+        enricher=AgyEnricher(settings),
+    )
+    runner = AgyRunner(settings, stream_runner=lambda **_: [])
+    runner.init_db()
+
+    getfile_calls = 0
+    sent_messages: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal getfile_calls
+        method = request.url.path.rsplit("/", 1)[-1]
+        payload = json.loads(request.content.decode("utf-8"))
+        if method == "getFile":
+            getfile_calls += 1
+            return httpx.Response(
+                400,
+                json={
+                    "ok": False,
+                    "error_code": 400,
+                    "description": "Bad Request: file is too big",
+                },
+            )
+        if method == "sendMessage":
+            sent_messages.append(payload["text"])
+            return httpx.Response(200, json={"ok": True, "result": {"message_id": 1}})
+        return httpx.Response(200, json={"ok": True, "result": True})
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    bot = TelegramBot(settings, service, agy_runner=runner, client=client)
+    try:
+        await bot.handle_update(
+            {
+                "update_id": 601,
+                "message": {
+                    "message_id": 6001,
+                    "from": {"id": 777001},
+                    "chat": {"id": 777001},
+                    "photo": [{"file_id": "too_big_photo", "width": 100, "height": 100}],
+                },
+            }
+        )
+    finally:
+        await client.aclose()
+
+    assert getfile_calls == 1
+    assert sent_messages
+    assert "Bad Request: file is too big" in sent_messages[-1]
+    assert "did not return a valid file_path" not in sent_messages[-1]
+    assert "123456:SECRET_TG_TOKEN" not in sent_messages[-1]
+
+
+async def test_telegram_media_retries_transient_errors_429_and_redacts_token(
+    tmp_path: Path,
+) -> None:
+    data_dir = tmp_path / "data"
+    workspace = tmp_path / "agy_workspace"
+    workspace.mkdir(parents=True, exist_ok=True)
+    secret_token = "999888:ULTRA_SECRET_BOT_TOKEN"
+    settings = Settings(
+        data_dir=data_dir,
+        agy_workspace=workspace,
+        agy_user="",
+        telegram_bot_token=secret_token,
+        allowed_telegram_user_ids="777001",
+    )
+    storage = ArticleStorage(data_dir)
+    storage.init_db()
+    service = ArticleService(
+        settings=settings,
+        storage=storage,
+        scraper=FakeTgScraper(data_dir),
+        enricher=AgyEnricher(settings),
+    )
+
+    getfile_attempts = 0
+    download_attempts = 0
+    sleep_calls: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        sleep_calls.append(delay)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal getfile_attempts, download_attempts
+        if "/file/bot" in request.url.path:
+            download_attempts += 1
+            if download_attempts == 1:
+                raise httpx.ReadTimeout("", request=request)
+            return httpx.Response(200, content=b"RECOVERED_PHOTO")
+
+        method = request.url.path.rsplit("/", 1)[-1]
+        if method == "getFile":
+            getfile_attempts += 1
+            if getfile_attempts == 1:
+                raise httpx.RemoteProtocolError("Server disconnected without sending a response")
+            if getfile_attempts == 2:
+                return httpx.Response(
+                    429,
+                    json={
+                        "ok": False,
+                        "error_code": 429,
+                        "description": "Too Many Requests: retry after 1",
+                        "parameters": {"retry_after": 1},
+                    },
+                )
+            return httpx.Response(
+                200, json={"ok": True, "result": {"file_path": "photos/recovered.jpg"}}
+            )
+        return httpx.Response(200, json={"ok": True, "result": True})
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    bot = TelegramBot(settings, service, client=client)
+    bot._media_retry_sleep = fake_sleep
+    try:
+        saved = await bot._download_telegram_media(
+            {"photo": [{"file_id": "retry_photo", "width": 100, "height": 100}]},
+            user_msg_id=7001,
+        )
+        assert saved is not None
+        assert saved.read_bytes() == b"RECOVERED_PHOTO"
+        assert getfile_attempts == 3
+        assert download_attempts == 2
+        assert sleep_calls == [0.5, 1.0, 0.5]
+
+        # Exhausting all download attempts redacts token from error string
+        def fail_download(request: httpx.Request) -> httpx.Response:
+            if "/file/bot" in request.url.path:
+                raise httpx.ReadTimeout(
+                    f"timed out requesting {request.url}",
+                    request=request,
+                )
+            return httpx.Response(
+                200, json={"ok": True, "result": {"file_path": "photos/fail.jpg"}}
+            )
+
+        fail_client = httpx.AsyncClient(transport=httpx.MockTransport(fail_download))
+        bot_fail = TelegramBot(settings, service, client=fail_client)
+        bot_fail._media_retry_sleep = fake_sleep
+        try:
+            with pytest.raises(RuntimeError) as exc_info:
+                await bot_fail._download_telegram_media(
+                    {"photo": [{"file_id": "fail_photo", "width": 100, "height": 100}]},
+                    user_msg_id=7002,
+                )
+            msg = str(exc_info.value)
+            assert "ReadTimeout" in msg
+            assert secret_token not in msg
+            assert "<redacted>" in msg
+        finally:
+            await fail_client.aclose()
+    finally:
+        await client.aclose()
+
+
+async def test_telegram_media_download_caps_concurrency(tmp_path: Path) -> None:
+    data_dir = tmp_path / "data"
+    workspace = tmp_path / "agy_workspace"
+    workspace.mkdir(parents=True, exist_ok=True)
+    settings = Settings(
+        data_dir=data_dir,
+        agy_workspace=workspace,
+        agy_user="",
+        telegram_bot_token="123456:FAKE_TOKEN",
+        allowed_telegram_user_ids="777001",
+    )
+    storage = ArticleStorage(data_dir)
+    storage.init_db()
+    service = ArticleService(
+        settings=settings,
+        storage=storage,
+        scraper=FakeTgScraper(data_dir),
+        enricher=AgyEnricher(settings),
+    )
+
+    active = 0
+    max_active = 0
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal active, max_active
+        active += 1
+        max_active = max(max_active, active)
+        try:
+            await asyncio.sleep(0.02)
+            if "/file/bot" in request.url.path:
+                return httpx.Response(200, content=b"IMG")
+            return httpx.Response(
+                200, json={"ok": True, "result": {"file_path": "photos/batch.jpg"}}
+            )
+        finally:
+            active -= 1
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    bot = TelegramBot(settings, service, client=client)
+    try:
+        paths = await asyncio.gather(
+            *(
+                bot._download_telegram_media(
+                    {"photo": [{"file_id": f"f_{idx}", "width": 100, "height": 100}]},
+                    user_msg_id=8000 + idx,
+                )
+                for idx in range(10)
+            )
+        )
+    finally:
+        await client.aclose()
+
+    assert max_active <= 4
+    assert len(paths) == 10
+    assert len({p for p in paths if p is not None}) == 10
+
+
+async def test_telegram_poll_loop_rebuilds_internal_client_and_preserves_external(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    data_dir = tmp_path / "data"
+    workspace = tmp_path / "agy_workspace"
+    workspace.mkdir(parents=True, exist_ok=True)
+    settings = Settings(
+        data_dir=data_dir,
+        agy_workspace=workspace,
+        agy_user="",
+        telegram_bot_token="123456:FAKE_TOKEN",
+        allowed_telegram_user_ids="777001",
+    )
+    storage = ArticleStorage(data_dir)
+    storage.init_db()
+    service = ArticleService(
+        settings=settings,
+        storage=storage,
+        scraper=FakeTgScraper(data_dir),
+        enricher=AgyEnricher(settings),
+    )
+
+    # 1. Internal client: PoolTimeout triggers immediate rebuild, and 3x ReadTimeout triggers rebuild
+    bot = TelegramBot(settings, service)
+    created_clients: list[httpx.AsyncClient] = []
+    attempt = 0
+
+    class FakeClient(httpx.AsyncClient):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            created_clients.append(self)
+
+        async def post(self, url: Any, *args: Any, **kwargs: Any) -> httpx.Response:
+            nonlocal attempt
+            attempt += 1
+            if attempt == 1:
+                raise httpx.PoolTimeout("")
+            if attempt in (2, 3, 4):
+                raise httpx.ReadTimeout("")
+            bot._stopping = True
+            return httpx.Response(
+                200,
+                json={"ok": True, "result": []},
+                request=httpx.Request("POST", str(url)),
+            )
+
+    async def noop_sleep(_: float) -> None:
+        return None
+
+    monkeypatch.setattr(asyncio, "sleep", noop_sleep)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(httpx, "AsyncClient", FakeClient)
+        with caplog.at_level(logging.WARNING, logger="app.telegram_bot"):
+            await bot._poll_loop()
+
+    assert len(created_clients) == 3
+    assert created_clients[0].is_closed
+    assert created_clients[1].is_closed
+    assert not created_clients[2].is_closed
+    await created_clients[2].aclose()
+
+    assert "Telegram polling error: PoolTimeout" in caplog.text
+    assert "Telegram polling error: ReadTimeout" in caplog.text
+
+    # 2. External client: MUST NEVER be closed or replaced on PoolTimeout
+    ext_attempts = 0
+
+    def ext_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal ext_attempts
+        ext_attempts += 1
+        if ext_attempts == 1:
+            raise httpx.PoolTimeout("")
+        bot_ext._stopping = True
+        return httpx.Response(200, json={"ok": True, "result": []})
+
+    ext_client = httpx.AsyncClient(transport=httpx.MockTransport(ext_handler))
+    bot_ext = TelegramBot(settings, service, client=ext_client)
+    try:
+        await bot_ext._poll_loop()
+        assert bot_ext._client is ext_client
+        assert not ext_client.is_closed
+    finally:
+        await ext_client.aclose()
