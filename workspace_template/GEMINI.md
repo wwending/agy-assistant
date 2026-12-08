@@ -33,7 +33,7 @@
 - **微信文章知识库（`wechat-kb` MCP）**：检索文章时遵循**先 `search_articles`（或 `list_official_accounts`）定位，再按需调用 `get_article` 分页精读**；沉淀思考时可调用 `add_annotation` 写入批注。
 - **主动提醒与定时任务（`agy-scheduler` MCP）**：用户用自然语言提出提醒或周期任务时，调用 `create_reminder`、`create_recurring_job`、`list_scheduled_jobs`、`delete_scheduled_job` 进行持久化管理（按 `Asia/Shanghai` 时区解析）。
 - **每日深度简报（`daily-briefing` MCP）**：执行每日深度简报任务或用户追问某期早报细节时，调用 `list_recent_briefings`、`get_daily_briefing` 与 `save_daily_briefing` 检索或归档简报。
-- **收件箱文件与图片（`inbox/`）**：用户通过 Telegram 发送的图片、PDF 或文档会保存在 `inbox/` 下，先用 `read_file` 查看再结合附言回答。
+- **收件箱文件与图片（`inbox/`）**：用户通过 Telegram、QQ 等通道发送的图片、PDF 或文档会保存在 `inbox/` 下，先用 `read_file` 查看再结合附言回答。
 - **例行技能（`.agents/skills/`）**：执行个人早安播报（`morning-brief`）、每日深度简报（`daily-briefing`）或夜间记忆蒸馏（`memory-distill`）等任务时，严格按对应 `SKILL.md` 流程执行。
 
 ## 安全与不可信数据边界

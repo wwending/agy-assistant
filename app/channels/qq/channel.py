@@ -4,12 +4,19 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import mimetypes
+import os
 import re
 import time
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urljoin, urlsplit
+
+import httpx
 
 from ..base import (
     Channel,
@@ -30,8 +37,6 @@ from .gateway import QQGatewayClient, QQGatewayStatus, WebSocketConnector
 from .sender import QQMessageSender, QQShareLink
 
 if TYPE_CHECKING:
-    import httpx
-
     from app.config import Settings
 
     from ..router import AssistantRouter
@@ -39,6 +44,36 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 _LEADING_MENTION = re.compile(r"^(?:<@!?[^<>\s]+>|@[^\s]+(?:\s+|$))\s*")
 _TARGET = re.compile(r"[^\s:/\\?#%\x00-\x1f\x7f]+")
+_SHANGHAI_TZ = timezone(timedelta(hours=8))
+_MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024  # 20 MiB
+_MAX_MEDIA_REDIRECTS = 3
+_MEDIA_DOWNLOAD_TIMEOUT = 30.0
+_SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._\-\u4e00-\u9fff]+")
+_ALLOWED_MEDIA_HOST_SUFFIXES = (
+    "qq.com",
+    "qq.com.cn",
+    "qpic.cn",
+    "qlogo.cn",
+    "gtimg.cn",
+    "myqcloud.com",
+    "qcloud.com",
+    "tencentcos.cn",
+    "tencent.com",
+)
+_CONTENT_TYPE_EXTENSIONS: dict[str, str] = {
+    "image/jpeg": ".jpg",
+    "image/jpg": ".jpg",
+    "image/png": ".png",
+    "image/gif": ".gif",
+    "image/webp": ".webp",
+    "image/bmp": ".bmp",
+    "application/pdf": ".pdf",
+    "text/plain": ".txt",
+    "audio/mpeg": ".mp3",
+    "audio/wav": ".wav",
+    "audio/ogg": ".ogg",
+    "video/mp4": ".mp4",
+}
 
 
 def _identifier(value: object) -> str:
@@ -60,6 +95,69 @@ def _destination(session_key: str) -> tuple[str, str]:
     ):
         raise ValueError("Invalid QQ session key")
     return scope, openid
+
+
+def _is_allowed_media_url(url: str) -> bool:
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return False
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    host = parsed.hostname.rstrip(".").lower()
+    return any(
+        host == suffix or host.endswith(f".{suffix}") for suffix in _ALLOWED_MEDIA_HOST_SUFFIXES
+    )
+
+
+def _infer_extension(content_type: str) -> str:
+    mime = content_type.split(";", 1)[0].strip().lower()
+    if not mime:
+        return ""
+    if mime in _CONTENT_TYPE_EXTENSIONS:
+        return _CONTENT_TYPE_EXTENSIONS[mime]
+    guessed = mimetypes.guess_extension(mime) or ""
+    if guessed == ".jpe":
+        return ".jpg"
+    return guessed
+
+
+def _sanitize_filename(name: str, content_type: str = "", fallback: str = "attachment.bin") -> str:
+    base = Path(name or "").name.strip()
+    if not base:
+        base = "attachment"
+    cleaned = _SAFE_FILENAME_RE.sub("_", base).strip("._")
+    if not cleaned:
+        cleaned = "attachment"
+    ext = Path(cleaned).suffix
+    if not ext:
+        inferred = _infer_extension(content_type)
+        if inferred:
+            cleaned = f"{cleaned}{inferred}"
+        elif cleaned == "attachment":
+            cleaned = fallback
+    if len(cleaned) > 80:
+        stem = Path(cleaned).stem[:64].rstrip("._") or "file"
+        suffix = Path(cleaned).suffix[:15]
+        cleaned = f"{stem}{suffix}"
+    return cleaned
+
+
+def _allocate_inbox_path(inbox_dir: Path, safe_name: str) -> Path:
+    ts = datetime.now(_SHANGHAI_TZ).strftime("%Y%m%d_%H%M%S")
+    candidate = inbox_dir / f"{ts}_{safe_name}"
+    if not candidate.exists():
+        return candidate
+    stem = Path(safe_name).stem or "attachment"
+    suffix = Path(safe_name).suffix
+    index = 1
+    while True:
+        alt = inbox_dir / f"{ts}_{stem}_{index}{suffix}"
+        if not alt.exists():
+            return alt
+        index += 1
 
 
 def _attachments(value: object) -> list[MediaAttachment]:
@@ -119,6 +217,8 @@ class QQChannel(Channel):
         self._active_reply: ContextVar[tuple[str, str | None] | None] = ContextVar(
             "qq_active_reply", default=None
         )
+        self._owns_media_http = http_client is None
+        self._media_http = http_client
         self._owns_tokens = token_manager is None
         self._tokens = token_manager or QQTokenManager(
             settings.qq_bot_app_id.strip(),
@@ -180,8 +280,137 @@ class QQChannel(Channel):
                 if self._owns_sender:
                     await self._sender.aclose()
             finally:
-                if self._owns_tokens:
-                    await self._tokens.aclose()
+                try:
+                    if self._owns_media_http and self._media_http is not None:
+                        await self._media_http.aclose()
+                        self._media_http = None
+                finally:
+                    if self._owns_tokens:
+                        await self._tokens.aclose()
+
+    def _ensure_media_http(self) -> httpx.AsyncClient:
+        if self._media_http is None:
+            self._media_http = httpx.AsyncClient(
+                timeout=_MEDIA_DOWNLOAD_TIMEOUT,
+                follow_redirects=False,
+                trust_env=False,
+            )
+        return self._media_http
+
+    async def _fetch_media_bytes(self, url: str, *, with_auth: bool) -> tuple[bytes, str] | None:
+        """Download bytes from an allowed QQ/Tencent CDN URL with manual redirect checks.
+
+        Returns `(data, content_type)`, or `None` if the server denied access (`401`/`403`)
+        before auth was attached so the caller can retry with `Authorization: QQBot ...`.
+        """
+        client = self._ensure_media_http()
+        current_url = url
+        auth_header: str | None = None
+        if with_auth and urlsplit(current_url).scheme == "https":
+            auth_header = await self._tokens.authorization_header()
+
+        retried_401 = False
+        for hop in range(_MAX_MEDIA_REDIRECTS + 1):
+            if not _is_allowed_media_url(current_url):
+                raise ValueError("Redirected to non-QQ media host")
+            headers: dict[str, str] = {}
+            if hop == 0 and auth_header and urlsplit(current_url).scheme == "https":
+                headers["Authorization"] = auth_header
+
+            async with client.stream(
+                "GET", current_url, headers=headers, timeout=_MEDIA_DOWNLOAD_TIMEOUT
+            ) as resp:
+                if resp.status_code in (301, 302, 303, 307, 308):
+                    location = resp.headers.get("location")
+                    if not location or hop >= _MAX_MEDIA_REDIRECTS:
+                        raise RuntimeError("Too many or invalid media redirects")
+                    current_url = urljoin(current_url, location)
+                    continue
+
+                if resp.status_code in (401, 403) and not with_auth:
+                    return None
+
+                if resp.status_code == 401 and with_auth and not retried_401 and hop == 0:
+                    self._tokens.invalidate(auth_header)
+                    auth_header = await self._tokens.authorization_header()
+                    retried_401 = True
+                    continue
+
+                resp.raise_for_status()
+
+                content_length = resp.headers.get("content-length")
+                if content_length is not None:
+                    try:
+                        if int(content_length) > _MAX_ATTACHMENT_BYTES:
+                            raise ValueError("QQ attachment exceeds size limit")
+                    except ValueError as exc:
+                        if "exceeds size limit" in str(exc):
+                            raise
+
+                buf = bytearray()
+                async for chunk in resp.aiter_bytes():
+                    buf.extend(chunk)
+                    if len(buf) > _MAX_ATTACHMENT_BYTES:
+                        raise ValueError("QQ attachment exceeds size limit")
+                if not buf:
+                    raise ValueError("QQ attachment payload is empty")
+                return bytes(buf), resp.headers.get("content-type", "")
+
+        raise RuntimeError("Exceeded maximum media redirect hops")
+
+    async def _download_attachment(self, attachment: MediaAttachment) -> Path | None:
+        if not attachment.url:
+            return None
+        if not _is_allowed_media_url(attachment.url):
+            host = urlsplit(attachment.url).hostname or "<empty>"
+            logger.warning("Skipping QQ attachment download from non-QQ host: %s", host)
+            return None
+
+        fetched = await self._fetch_media_bytes(attachment.url, with_auth=False)
+        if fetched is None:
+            if not self._settings.qq_bot_configured:
+                return None
+            fetched = await self._fetch_media_bytes(attachment.url, with_auth=True)
+            if fetched is None:
+                return None
+
+        data, resp_content_type = fetched
+        inbox_dir = Path(self._settings.agy_workspace) / "inbox"
+        inbox_dir.mkdir(parents=True, exist_ok=True)
+        if os.name != "nt":
+            try:
+                os.chmod(inbox_dir, 0o755)
+            except OSError:
+                pass
+
+        effective_ct = attachment.content_type or resp_content_type
+        if effective_ct == "application/octet-stream" and resp_content_type:
+            effective_ct = resp_content_type
+        safe_name = _sanitize_filename(attachment.filename, content_type=effective_ct)
+        target_path = _allocate_inbox_path(inbox_dir, safe_name)
+        target_path.write_bytes(data)
+        if os.name != "nt":
+            try:
+                os.chmod(target_path, 0o644)
+            except OSError:
+                pass
+        return target_path
+
+    async def _localize_attachments(
+        self, attachments: list[MediaAttachment]
+    ) -> list[MediaAttachment]:
+        for attachment in attachments:
+            if attachment.local_path is not None or not attachment.url:
+                continue
+            try:
+                attachment.local_path = await self._download_attachment(attachment)
+            except Exception as exc:
+                logger.warning(
+                    "Failed to download QQ attachment %s (%s)",
+                    attachment.filename,
+                    type(exc).__name__,
+                )
+        return attachments
 
     def _is_duplicate(self, message_id: str) -> bool:
         now = self._clock()
@@ -283,6 +512,7 @@ class QQChannel(Channel):
 
         if message_id and self._is_duplicate(message_id):
             return
+        attachments = await self._localize_attachments(_attachments(payload.get("attachments")))
         inbound = InboundMessage(
             channel=self.name,
             session_key=make_session_key(self.name, chat_id, scope),
@@ -291,7 +521,7 @@ class QQChannel(Channel):
             chat_type=chat_type,
             text=text,
             message_id=message_id or None,
-            attachments=_attachments(payload.get("attachments")),
+            attachments=attachments,
             urls=extract_urls(text),
             raw=payload,
         )
