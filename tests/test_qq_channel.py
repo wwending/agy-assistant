@@ -942,3 +942,206 @@ async def test_channel_pairing_code_redelivery_is_deduplicated_after_pairing(set
     )
     router.handle_message.assert_awaited_once()
     assert router.handle_message.await_args.args[0].text == "hello"
+
+
+async def test_qq_c2c_image_attachments_downloaded_to_inbox_and_routed(settings, tmp_path):
+    settings.agy_workspace = tmp_path / "agy"
+    image_bytes = b"\xff\xd8\xff\xe0FAKE_QQ_JPEG"
+    seen_urls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_urls.append(str(request.url))
+        assert "authorization" not in {k.lower() for k in request.headers}
+        return httpx.Response(
+            200,
+            content=image_bytes,
+            headers={"content-type": "image/jpeg"},
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    runner = AsyncMock()
+    runner.run_turn.return_value = SimpleNamespace(
+        response="收到图片",
+        conversation_id="conv-1",
+        status="SUCCESS",
+        model="gemini-4-neon-medium",
+        error=None,
+    )
+    sender = create_autospec(QQMessageSender, instance=True)
+    sender.send_c2c_message = AsyncMock(return_value="reply-1")
+
+    from app.channels import ChannelRegistry
+
+    registry = ChannelRegistry()
+    router = AssistantRouter(settings=settings, channel_registry=registry, agy_runner=runner)
+    channel = QQChannel(settings, router, sender=sender, http_client=client)
+    registry.register(channel)
+
+    try:
+        await channel.handle_gateway_event(
+            C2C,
+            {
+                "id": "img-msg-1",
+                "author": {"user_openid": "person"},
+                "content": "",
+                "attachments": [
+                    {
+                        "filename": "E98FE63408E82F8605EB4227EE7AD481.jpg",
+                        "content_type": "image/jpeg",
+                        "url": "//multimedia.nt.qq.com.cn/download?fileid=abc",
+                    }
+                ],
+            },
+        )
+    finally:
+        await client.aclose()
+
+    assert seen_urls == ["https://multimedia.nt.qq.com.cn/download?fileid=abc"]
+    inbox_files = list(
+        (settings.agy_workspace / "inbox").glob("*_E98FE63408E82F8605EB4227EE7AD481.jpg")
+    )
+    assert len(inbox_files) == 1
+    assert inbox_files[0].read_bytes() == image_bytes
+
+    runner.run_turn.assert_awaited_once()
+    prompt_arg = runner.run_turn.await_args.args[1]
+    assert "请查看以下附件并结合上下文回答。" in prompt_arg
+    assert "read_file" in prompt_arg
+    assert str(inbox_files[0]) in prompt_arg
+
+
+async def test_qq_attachment_auth_retry_and_redirect_validation(settings, tmp_path):
+    settings.agy_workspace = tmp_path / "agy"
+    calls: list[tuple[str, str | None]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        auth = request.headers.get("authorization")
+        calls.append((url, auth))
+        if url == "https://bots.qq.com/app/getAppAccessToken":
+            return httpx.Response(200, json={"access_token": "tok-media", "expires_in": 7200})
+        if url == "https://multimedia.nt.qq.com.cn/auth-needed":
+            if auth != "QQBot tok-media":
+                return httpx.Response(401)
+            return httpx.Response(
+                302,
+                headers={"location": "https://cdn.qpic.cn/final/pic.png"},
+            )
+        if url == "https://cdn.qpic.cn/final/pic.png":
+            # Authorization must NOT leak across redirects
+            assert auth is None
+            return httpx.Response(200, content=b"PNG_DATA", headers={"content-type": "image/png"})
+        if url == "https://multimedia.nt.qq.com.cn/bad-redirect":
+            return httpx.Response(302, headers={"location": "http://127.0.0.1:8765/secret"})
+        return httpx.Response(404)
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    router = create_autospec(AssistantRouter, instance=True)
+    channel = QQChannel(settings, router, http_client=client)
+
+    try:
+        await channel.handle_gateway_event(
+            C2C,
+            {
+                "id": "auth-redir-1",
+                "author": {"user_openid": "person"},
+                "content": "look",
+                "attachments": [
+                    {
+                        "filename": "../../evil_name",
+                        "content_type": "image/png",
+                        "url": "https://multimedia.nt.qq.com.cn/auth-needed",
+                    },
+                    {
+                        "filename": "ssrf.jpg",
+                        "content_type": "image/jpeg",
+                        "url": "https://multimedia.nt.qq.com.cn/bad-redirect",
+                    },
+                ],
+            },
+        )
+    finally:
+        await client.aclose()
+
+    router.handle_message.assert_awaited_once()
+    (msg,) = router.handle_message.await_args.args
+    assert len(msg.attachments) == 2
+
+    saved_path = msg.attachments[0].local_path
+    assert saved_path is not None
+    assert saved_path.parent == settings.agy_workspace / "inbox"
+    assert saved_path.name.endswith("_evil_name.png")
+    assert saved_path.read_bytes() == b"PNG_DATA"
+
+    # Disallowed redirect target is safely rejected without breaking message delivery
+    assert msg.attachments[1].local_path is None
+    assert not any(url.startswith("http://127.0.0.1") for url, _ in calls)
+
+
+async def test_qq_attachment_size_limit_collision_and_stop_cleanup(settings, tmp_path):
+    settings.agy_workspace = tmp_path / "agy"
+    payload_a = b"AAA"
+    payload_b = b"BBB"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url.endswith("/a.jpg"):
+            return httpx.Response(200, content=payload_a)
+        if url.endswith("/b.jpg"):
+            return httpx.Response(200, content=payload_b)
+        if url.endswith("/huge.jpg"):
+            return httpx.Response(
+                200,
+                content=b"small-body-with-huge-header",
+                headers={"content-length": str(25 * 1024 * 1024)},
+            )
+        return httpx.Response(404)
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    router = create_autospec(AssistantRouter, instance=True)
+    channel = QQChannel(settings, router, http_client=client)
+
+    try:
+        await channel.handle_gateway_event(
+            C2C,
+            {
+                "id": "multi-1",
+                "author": {"user_openid": "person"},
+                "content": "files",
+                "attachments": [
+                    {
+                        "filename": "same.jpg",
+                        "content_type": "image/jpeg",
+                        "url": "https://multimedia.nt.qq.com.cn/a.jpg",
+                    },
+                    {
+                        "filename": "same.jpg",
+                        "content_type": "image/jpeg",
+                        "url": "https://multimedia.nt.qq.com.cn/b.jpg",
+                    },
+                    {
+                        "filename": "huge.jpg",
+                        "content_type": "image/jpeg",
+                        "url": "https://multimedia.nt.qq.com.cn/huge.jpg",
+                    },
+                ],
+            },
+        )
+    finally:
+        await client.aclose()
+
+    (msg,) = router.handle_message.await_args.args
+    path_a, path_b, path_huge = (att.local_path for att in msg.attachments)
+    assert path_a is not None and path_b is not None
+    assert path_a != path_b
+    assert path_a.read_bytes() == payload_a
+    assert path_b.read_bytes() == payload_b
+    assert path_huge is None
+
+    # Verify stop() closes lazily owned media HTTP client when http_client is None
+    owned_channel = QQChannel(settings, router)
+    media_client = owned_channel._ensure_media_http()
+    assert not media_client.is_closed
+    await owned_channel.stop()
+    assert media_client.is_closed
+    assert owned_channel._media_http is None

@@ -923,12 +923,23 @@ class AssistantRouter:
             )
         prompt = sanitize_assistant_prompt(text)
         if msg.attachments:
-            attachments = "\n".join(
-                f"- {attachment.filename}"
-                + (f" ({attachment.local_path})" if attachment.local_path is not None else "")
+            has_local = any(attachment.local_path is not None for attachment in msg.attachments)
+            lines = [
+                f"- {attachment.filename} ({attachment.local_path})"
+                if attachment.local_path is not None
+                else f"- {attachment.filename}（未下载到本地工作区）"
                 for attachment in msg.attachments
-            )
-            prompt = f"{prompt}\n\n附件：\n{attachments}".lstrip()
+            ]
+            attachments = "\n".join(lines)
+            if has_local:
+                if not prompt.strip():
+                    prompt = "请查看以下附件并结合上下文回答。"
+                header = "附件（已保存的文件请用 read_file 查看）："
+            else:
+                if not prompt.strip():
+                    prompt = "用户发送了附件，但未能下载到本地工作区。"
+                header = "附件："
+            prompt = f"{prompt}\n\n{header}\n{attachments}".lstrip()
         if channel.capabilities.supports_typing_indicator:
             try:
                 await channel.send_typing(msg.session_key)

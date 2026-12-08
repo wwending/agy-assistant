@@ -601,7 +601,12 @@ async def test_free_form_turn_typing_attachments_and_stream_degradation(stream):
     )
     channel.typing.assert_awaited_once_with(key)
     assert runner.turns == [
-        (key, f"[用户消息] /unknown see file\n\n附件：\n- report.pdf ({local_path})", False, stream)
+        (
+            key,
+            f"[用户消息] /unknown see file\n\n附件（已保存的文件请用 read_file 查看）：\n- report.pdf ({local_path})",
+            False,
+            stream,
+        )
     ]
     assert len(replies) == 2
     assert "".join(reply.text for reply in replies) == "final example[.]com/route"
@@ -773,3 +778,33 @@ async def test_registry_send_proactive_many_and_router_jobs_multi_target():
     router, _ = build_router(scheduler=Mock(list_jobs=Mock(return_value=[multi_job])))
     jobs_reply = (await router.handle_message(inbound("/jobs")))[0].text
     assert "telegram:42, qq:c2c:person" in jobs_reply
+
+
+async def test_router_attachment_only_and_undownloaded_prompts(tmp_path):
+    runner = RecordingRunner()
+    router, _ = build_router(agy_runner=runner)
+
+    # 1. Image-only message with local_path set -> injects default prompt and read_file instruction
+    saved = tmp_path / "inbox" / "20261208_230000_photo.jpg"
+    await router.handle_message(
+        inbound(
+            "",
+            attachments=[MediaAttachment("photo.jpg", "image/jpeg", local_path=saved)],
+        )
+    )
+    assert runner.turns[-1][1] == (
+        "请查看以下附件并结合上下文回答。\n\n"
+        "附件（已保存的文件请用 read_file 查看）：\n"
+        f"- photo.jpg ({saved})"
+    )
+
+    # 2. Attachment without local_path -> explicitly marks undownloaded
+    await router.handle_message(
+        inbound(
+            "",
+            attachments=[MediaAttachment("photo.jpg", "image/jpeg", local_path=None)],
+        )
+    )
+    assert runner.turns[-1][1] == (
+        "用户发送了附件，但未能下载到本地工作区。\n\n附件：\n- photo.jpg（未下载到本地工作区）"
+    )
