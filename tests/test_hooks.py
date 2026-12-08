@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
@@ -249,12 +250,23 @@ def test_workspace_template_limits_json_schemas_and_line_endings() -> None:
         "command(sudo)",
         "command(ssh)",
         "command(curl)",
-        "write_file(.agents/)",
+        "write_file(/home/assistant/agy/.agents/)",
+        "write_file(/home/assistant/.gemini/antigravity-cli/settings.json)",
+        "write_file(/home/assistant/agy/settings.json)",
         "read_file(/etc/shadow)",
         "read_file(/root/)",
         "read_file(/opt/wechat-article-kb/.env)",
     ):
         assert required_deny in settings_data["permissions"]["deny"]
+
+    for list_name in ("allow", "ask", "deny"):
+        for rule in settings_data["permissions"][list_name]:
+            match = re.fullmatch(r"(?:read_file|write_file)\((.+)\)", rule)
+            if match:
+                target = match.group(1)
+                assert target == "*" or target.startswith("/"), (
+                    f"Non-absolute path rule in {list_name}: {rule}"
+                )
 
     # 3. hooks.json valid JSON matching Antigravity camelCase schema & pointing to real scripts
     hooks_data = json.loads(hooks_json_path.read_text(encoding="utf-8"))
