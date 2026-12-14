@@ -111,3 +111,7 @@ _Avoid_: Whitelist, approved users, friend list
 **Blocked Attempt**:
 A redacted summary of an unauthorized inbound message rejected by a Channel's Allowlist, recording sender identity and timestamps without retaining message content.
 _Avoid_: Pending user, rejected log, audit dump
+
+**Inbound Coalescing**:
+The channel-neutral aggregation of consecutive user messages within a Session—across brief idle bursts and busy-period follow-ups—into a single coherent Assistant turn without interrupting an in-progress reply.
+_Avoid_: Batch queue, message buffer, debounce hack

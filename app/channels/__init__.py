@@ -17,6 +17,7 @@ from .base import (
     sanitize_outbound_urls,
     split_message_chunks,
 )
+from .coalescer import InboundCoalescer
 from .qq import (
     QQAuthError,
     QQChannel,
@@ -46,6 +47,7 @@ __all__ = [
     "ChannelCapabilities",
     "ChannelRegistry",
     "ChatType",
+    "InboundCoalescer",
     "InboundMessage",
     "MediaAttachment",
     "OutboundMessage",

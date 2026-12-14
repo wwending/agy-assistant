@@ -107,6 +107,7 @@ class MediaAttachment:
     local_path: Path | None = None
     url: str | None = None
     caption: str = ""
+    error: str | None = None
 
 
 @dataclass
