@@ -8,6 +8,7 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any
 
+import anyio
 import httpx
 import pytest
 
@@ -1354,5 +1355,328 @@ async def test_telegram_poll_loop_rebuilds_internal_client_and_preserves_externa
         await bot_ext._poll_loop()
         assert bot_ext._client is ext_client
         assert not ext_client.is_closed
+    finally:
+        await ext_client.aclose()
+
+
+async def test_telegram_concurrent_reset_does_not_interrupt_inflight_requests_or_polling(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    data_dir = tmp_path / "data"
+    workspace = tmp_path / "agy_workspace"
+    workspace.mkdir(parents=True, exist_ok=True)
+    settings = Settings(
+        data_dir=data_dir,
+        agy_workspace=workspace,
+        agy_user="",
+        telegram_bot_token="123456:FAKE_TOKEN",
+        allowed_telegram_user_ids="777001",
+    )
+    storage = ArticleStorage(data_dir)
+    storage.init_db()
+    service = ArticleService(
+        settings=settings,
+        storage=storage,
+        scraper=FakeTgScraper(data_dir),
+        enricher=AgyEnricher(settings),
+    )
+
+    bot = TelegramBot(settings, service)
+    req_a_started = asyncio.Event()
+    release_req_a = asyncio.Event()
+    created_clients: list[httpx.AsyncClient] = []
+
+    class ConcurrentClient(httpx.AsyncClient):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self.idx = len(created_clients)
+            created_clients.append(self)
+
+        async def post(self, url: Any, *args: Any, **kwargs: Any) -> httpx.Response:
+            payload = kwargs.get("json") or {}
+            text = str(payload.get("text") or "")
+            if text == "req_a":
+                req_a_started.set()
+                await release_req_a.wait()
+                if self.is_closed:
+                    raise anyio.ClosedResourceError()
+                return httpx.Response(
+                    200,
+                    json={"ok": True, "result": {"message_id": 9001}},
+                    request=httpx.Request("POST", str(url)),
+                )
+            if text == "req_b":
+                raise httpx.ConnectError("transient connect error")
+            if str(url).endswith("/getUpdates"):
+                bot._stopping = True
+                return httpx.Response(
+                    200,
+                    json={"ok": True, "result": []},
+                    request=httpx.Request("POST", str(url)),
+                )
+            return httpx.Response(
+                200,
+                json={"ok": True, "result": {"message_id": 9002 + self.idx}},
+                request=httpx.Request("POST", str(url)),
+            )
+
+    async def noop_sleep(_: float) -> None:
+        return None
+
+    bot._send_retry_sleep = noop_sleep
+
+    with monkeypatch.context() as mp:
+        mp.setattr(httpx, "AsyncClient", ConcurrentClient)
+        poll_task = asyncio.create_task(bot._poll_loop())
+        try:
+            task_a = asyncio.create_task(bot.send_message(777001, "req_a", parse_mode=None))
+            await req_a_started.wait()
+            c1 = bot._client
+            assert c1 is not None
+
+            # Request B fails with ConnectError and triggers _reset_client(failed_client=c1).
+            # Because Request A is still in-flight on c1, c1 MUST remain open until Request A finishes.
+            res_b, err_b, retryable_b, _ = await bot._api_call_raw(
+                "sendMessage", {"chat_id": 777001, "text": "req_b"}
+            )
+            assert res_b is None
+            assert err_b == "ConnectError: transient connect error"
+            assert retryable_b is True
+            assert not c1.is_closed
+            assert bot._client is None
+
+            # Request C borrows a brand-new API client c2 while c1 is still finishing Request A.
+            msg_c = await bot.send_message(777001, "req_c", parse_mode=None)
+            c2 = bot._client
+            assert c2 is not None
+            assert c2 is not c1
+            assert msg_c is not None
+            assert not c1.is_closed
+
+            # Poll loop uses its own dedicated _poll_client distinct from API clients c1 and c2.
+            await poll_task
+            assert bot._poll_client is not None
+            assert bot._poll_client not in (c1, c2)
+            assert not bot._poll_client.is_closed
+
+            # Let Request A finish; c1 should close immediately once its last inflight call exits.
+            release_req_a.set()
+            msg_a = await task_a
+            assert msg_a == 9001
+            assert c1.is_closed
+            assert not c2.is_closed
+            assert not bot._poll_client.is_closed
+        finally:
+            release_req_a.set()
+            await bot.stop()
+
+    assert all(client.is_closed for client in created_clients)
+
+
+async def test_telegram_closed_resource_error_retries_and_formats_without_empty_reason(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    data_dir = tmp_path / "data"
+    workspace = tmp_path / "agy_workspace"
+    workspace.mkdir(parents=True, exist_ok=True)
+    secret_token = "888777:SECRET_CLOSED_TOKEN"
+    settings = Settings(
+        data_dir=data_dir,
+        agy_workspace=workspace,
+        agy_user="",
+        telegram_bot_token=secret_token,
+        allowed_telegram_user_ids="777001",
+        message_coalesce_media_ms=0,
+    )
+    storage = ArticleStorage(data_dir)
+    storage.init_db()
+    service = ArticleService(
+        settings=settings,
+        storage=storage,
+        scraper=FakeTgScraper(data_dir),
+        enricher=AgyEnricher(settings),
+    )
+    runner = AgyRunner(settings, stream_runner=lambda **_: [])
+    runner.init_db()
+
+    getfile_attempts = 0
+    download_attempts = 0
+    sleep_calls: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        sleep_calls.append(delay)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal getfile_attempts, download_attempts
+        if "/file/bot" in request.url.path:
+            download_attempts += 1
+            if download_attempts == 1:
+                raise anyio.ClosedResourceError()
+            return httpx.Response(200, content=b"OK_AFTER_CLOSED_RESOURCE")
+        method = request.url.path.rsplit("/", 1)[-1]
+        if method == "getFile":
+            getfile_attempts += 1
+            if getfile_attempts == 1:
+                raise anyio.ClosedResourceError()
+            return httpx.Response(200, json={"ok": True, "result": {"file_path": "photos/ok.jpg"}})
+        return httpx.Response(200, json={"ok": True, "result": True})
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    bot = TelegramBot(settings, service, agy_runner=runner, client=client)
+    bot._media_retry_sleep = fake_sleep
+    try:
+        saved = await bot._download_telegram_media(
+            {"photo": [{"file_id": "closed_recover", "width": 100, "height": 100}]},
+            user_msg_id=9101,
+        )
+        assert saved is not None
+        assert saved.read_bytes() == b"OK_AFTER_CLOSED_RESOURCE"
+        assert getfile_attempts == 2
+        assert download_attempts == 2
+        assert sleep_calls == [0.5, 0.5]
+    finally:
+        await client.aclose()
+
+    # Exhausting ClosedResourceError on getFile AND bare ClosedResourceError escaping download
+    # both format non-empty reasons without leaking the token.
+    sent_messages: list[str] = []
+
+    def always_closed_handler(request: httpx.Request) -> httpx.Response:
+        method = request.url.path.rsplit("/", 1)[-1]
+        if method == "getFile":
+            raise anyio.ClosedResourceError()
+        if method == "sendMessage":
+            payload = json.loads(request.content.decode("utf-8"))
+            sent_messages.append(payload["text"])
+            return httpx.Response(200, json={"ok": True, "result": {"message_id": 11}})
+        return httpx.Response(200, json={"ok": True, "result": True})
+
+    fail_client = httpx.AsyncClient(transport=httpx.MockTransport(always_closed_handler))
+    bot_fail = TelegramBot(settings, service, agy_runner=runner, client=fail_client)
+    bot_fail._media_retry_sleep = fake_sleep
+    try:
+        with caplog.at_level(logging.WARNING, logger="app.telegram_bot"):
+            await bot_fail._handle_assistant_turn(
+                chat_id=777001,
+                user_msg_id=9102,
+                text="",
+                message={"photo": [{"file_id": "always_closed", "width": 100, "height": 100}]},
+            )
+            assert sent_messages
+            assert "ClosedResourceError" in sent_messages[-1]
+            assert "<code></code>" not in sent_messages[-1]
+            assert secret_token not in sent_messages[-1]
+
+            async def raise_bare_closed(*_args: Any, **_kwargs: Any) -> Path | None:
+                raise anyio.ClosedResourceError(f"stream closed for {secret_token}")
+
+            monkeypatch.setattr(bot_fail, "_download_telegram_media", raise_bare_closed)
+            await bot_fail._handle_assistant_turn(
+                chat_id=777001,
+                user_msg_id=9103,
+                text="",
+                message={"photo": [{"file_id": "bare_closed", "width": 100, "height": 100}]},
+            )
+            assert "ClosedResourceError: stream closed for &lt;redacted&gt;" in sent_messages[-1]
+            assert "<code></code>" not in sent_messages[-1]
+            assert secret_token not in sent_messages[-1]
+    finally:
+        await bot_fail._coalescer.shutdown()
+        await fail_client.aclose()
+
+    assert (
+        "Failed to download Telegram media for msg 9102: Telegram getFile failed: ClosedResourceError"
+        in caplog.text
+    )
+    assert (
+        "Failed to download Telegram media for msg 9103: ClosedResourceError: stream closed for <redacted>"
+        in caplog.text
+    )
+
+
+async def test_telegram_send_message_retries_transient_and_closed_resource_errors(
+    tmp_path: Path,
+) -> None:
+    data_dir = tmp_path / "data"
+    workspace = tmp_path / "agy_workspace"
+    workspace.mkdir(parents=True, exist_ok=True)
+    settings = Settings(
+        data_dir=data_dir,
+        agy_workspace=workspace,
+        agy_user="",
+        telegram_bot_token="123456:FAKE_TOKEN",
+        allowed_telegram_user_ids="777001",
+    )
+    storage = ArticleStorage(data_dir)
+    storage.init_db()
+    service = ArticleService(
+        settings=settings,
+        storage=storage,
+        scraper=FakeTgScraper(data_dir),
+        enricher=AgyEnricher(settings),
+    )
+
+    attempts = 0
+    seen_parse_modes: list[str | None] = []
+    sleep_calls: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        sleep_calls.append(delay)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        payload = json.loads(request.content.decode("utf-8"))
+        seen_parse_modes.append(payload.get("parse_mode"))
+        if attempts == 1:
+            raise httpx.ConnectError("connect reset")
+        if attempts == 2:
+            raise anyio.ClosedResourceError()
+        return httpx.Response(200, json={"ok": True, "result": {"message_id": 4321}})
+
+    ext_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    bot = TelegramBot(settings, service, client=ext_client)
+    bot._send_retry_sleep = fake_sleep
+    try:
+        # 1. HTML send retries ConnectError & ClosedResourceError and keeps parse_mode="HTML"
+        msg_id = await bot.send_message(777001, "<b>hello</b>", parse_mode="HTML")
+        assert msg_id == 4321
+        assert attempts == 3
+        assert seen_parse_modes == ["HTML", "HTML", "HTML"]
+        assert sleep_calls == [0.5, 1.0]
+        assert not ext_client.is_closed
+        assert bot._client is ext_client
+
+        # 2. Exhausting ClosedResourceError stops after max_attempts without plain-text fallback
+        fail_attempts = 0
+
+        def always_closed(request: httpx.Request) -> httpx.Response:
+            nonlocal fail_attempts
+            fail_attempts += 1
+            raise anyio.ClosedResourceError()
+
+        fail_ext = httpx.AsyncClient(transport=httpx.MockTransport(always_closed))
+        bot_fail = TelegramBot(settings, service, client=fail_ext)
+        bot_fail._send_retry_sleep = fake_sleep
+        try:
+            res = await bot_fail.send_message(777001, "<b>fail</b>", parse_mode="HTML")
+            assert res is None
+            assert fail_attempts == bot_fail._send_message_max_attempts
+            assert not fail_ext.is_closed
+            assert bot_fail._client is fail_ext
+        finally:
+            await fail_ext.aclose()
+
+        # 3. parse_mode=None also retries ClosedResourceError and recovers
+        attempts = 0
+        seen_parse_modes.clear()
+        sleep_calls.clear()
+        msg_id_plain = await bot.send_message(777001, "plain", parse_mode=None)
+        assert msg_id_plain == 4321
+        assert attempts == 3
+        assert seen_parse_modes == [None, None, None]
     finally:
         await ext_client.aclose()
