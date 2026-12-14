@@ -30,7 +30,11 @@ class DisabledChatBackend:
 
     def __init__(self, settings: Settings | None = None) -> None:
         self.settings = settings
-        self._global_semaphore = asyncio.Semaphore(1)
+        interactive_limit = max(1, int(settings.agy_interactive_concurrency)) if settings else 2
+        background_limit = max(1, int(settings.agy_background_concurrency)) if settings else 1
+        self._interactive_semaphore = asyncio.Semaphore(interactive_limit)
+        self._background_semaphore = asyncio.Semaphore(background_limit)
+        self._global_semaphore = self._background_semaphore
         self.active_session_key: str | None = None
 
     def init_db(self) -> None:

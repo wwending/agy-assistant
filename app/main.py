@@ -74,7 +74,7 @@ def create_app(
         scraper = ArticleScraper(cfg.data_dir)
         enricher = create_enrichment_backend(
             cfg,
-            semaphore=runner._global_semaphore,
+            semaphore=getattr(runner, "_background_semaphore", runner._global_semaphore),
             resolved_backend=resolved_backend,
         )
         svc = ArticleService(
