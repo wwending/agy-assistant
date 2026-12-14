@@ -223,6 +223,9 @@ def create_app(
             await plugin_manager.shutdown()
             await sched.stop()
             await svc.stop_worker()
+            runner_shutdown = getattr(runner, "shutdown", None)
+            if callable(runner_shutdown):
+                await runner_shutdown()
 
     application = FastAPI(
         title="AGY Personal Assistant & WeChat Article Knowledge Base",

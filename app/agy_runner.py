@@ -13,9 +13,10 @@ import sqlite3
 import sys
 import threading
 import time
+from collections import deque
 from collections.abc import AsyncIterable, Awaitable, Callable, Iterable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -146,6 +147,26 @@ class ChatSession:
         self.session_key = normalize_session_key(self.session_key)
         if self.chat_id is None:
             self.chat_id = extract_legacy_telegram_chat_id(self.session_key)
+
+
+@dataclass
+class _PersistentWorker:
+    """Long-lived per-session `agy --input-format stream-json` subprocess state."""
+
+    session_key: str
+    proc: asyncio.subprocess.Process
+    model: str
+    conversation_id: str | None
+    disable_slash_commands: bool
+    stderr_lines: deque[str] = field(default_factory=lambda: deque(maxlen=200))
+    stderr_task: asyncio.Task[None] | None = None
+    idle_timer: asyncio.Task[None] | None = None
+    busy: bool = False
+    last_used_at: float = field(default_factory=time.monotonic)
+    turns_completed: int = 0
+    cumulative_input_tokens: int = 0
+    cumulative_output_tokens: int = 0
+    cumulative_total_tokens: int = 0
 
 
 def resolve_model_name(model: str | None, default_model: str) -> str:
@@ -398,6 +419,46 @@ def parse_stream_json_item(
     return None, None
 
 
+@dataclass
+class _TurnAccumulator:
+    """Per-turn NDJSON stream state shared between one-shot and persistent executions."""
+
+    session_key: str
+    seen_conv_id: str | None
+    on_event: Callable[[AgyStreamEvent], Awaitable[None]] | None = None
+    text_chunks: list[str] = field(default_factory=list)
+    result_payload: dict[str, Any] | None = None
+    last_context_tokens: int = 0
+    saw_activity: bool = False
+
+    async def consume(self, item: str | dict[str, Any] | AgyStreamEvent) -> bool:
+        """Consume one parsed stream item and return True when a terminal `result` arrives."""
+        event, res = parse_stream_json_item(item)
+        if event is None:
+            return False
+        if event.conversation_id:
+            self.seen_conv_id = event.conversation_id
+        if event.text_delta:
+            self.text_chunks.append(event.text_delta)
+            self.saw_activity = True
+        if event.event_type == "step_update":
+            if event.step_type in {"agent_response", "tool"}:
+                self.saw_activity = True
+            if event.step_type == "agent_response":
+                step_context = event.input_tokens + event.cache_read_tokens
+                if step_context > 0:
+                    self.last_context_tokens = step_context
+        if res is not None:
+            self.result_payload = res
+            self.saw_activity = True
+        if self.on_event is not None:
+            try:
+                await self.on_event(event)
+            except Exception as exc:
+                logger.warning("on_event callback failed for session %s: %s", self.session_key, exc)
+        return res is not None
+
+
 class AgyRunner:
     """Manages isolated per-turn `agy` CLI invocations, Sessions, locking, and compaction."""
 
@@ -419,6 +480,8 @@ class AgyRunner:
         # Backwards-compatible alias used by Enrichment and tests.
         self._global_semaphore = self._background_semaphore
         self._active_procs: dict[str, asyncio.subprocess.Process] = {}
+        self._workers: dict[str, _PersistentWorker] = {}
+        self._closing_tasks: set[asyncio.Task[None]] = set()
         self._cancelled_chats: set[str] = set()
         self._active_interactive_sessions: list[tuple[int, str]] = []
         self._active_background_sessions: list[tuple[int, str]] = []
@@ -601,20 +664,26 @@ class AgyRunner:
 
     def reset_session(self, chat_id: int | str) -> None:
         """Clear the active `conversation_id` and counters for `chat_id` (`/new`)."""
-        session = self.get_session(chat_id)
+        session_key = normalize_session_key(chat_id)
+        session = self.get_session(session_key)
         session.conversation_id = None
         session.last_input_tokens = 0
         session.turn_count = 0
         session.updated_at = _utc_now_iso()
-        self._save_session(chat_id, session)
+        self._save_session(session_key, session)
+        self._evict_worker_sync(session_key)
 
     def set_model(self, chat_id: int | str, model: str | None) -> str:
         """Switch the default model for `chat_id` (None / 'reset' restores default)."""
+        session_key = normalize_session_key(chat_id)
         resolved = resolve_model_name(model, self.settings.agy_chat_model)
-        session = self.get_session(chat_id)
+        session = self.get_session(session_key)
         session.active_model = resolved
         session.updated_at = _utc_now_iso()
-        self._save_session(chat_id, session)
+        self._save_session(session_key, session)
+        worker = self._workers.get(session_key)
+        if worker is not None and worker.model != resolved:
+            self._evict_worker_sync(session_key)
         return resolved
 
     async def cancel_chat(self, chat_id: int | str) -> bool:
@@ -629,6 +698,10 @@ class AgyRunner:
             return False
 
         self._cancelled_chats.add(session_key)
+        worker = self._workers.get(session_key)
+        if worker is not None and worker.proc is proc:
+            self._workers.pop(session_key, None)
+            self._cancel_idle_timer(worker)
         self._signal_process(proc, force=False)
         try:
             await asyncio.wait_for(proc.wait(), timeout=2.0)
@@ -675,6 +748,7 @@ class AgyRunner:
         disable_slash_commands: bool,
         compact_prompt: str | None = None,
         timeout_seconds: int | None = None,
+        persistent: bool = False,
     ) -> list[str]:
         """Build the raw `agy` CLI command list (before `runuser` wrapping)."""
         effective_timeout = (
@@ -683,6 +757,27 @@ class AgyRunner:
             else int(self.settings.agy_turn_timeout_seconds)
         )
         cmd: list[str] = [self.settings.agy_bin]
+        if persistent and compact_prompt is None:
+            if conversation_id:
+                cmd.extend(["--conversation", conversation_id])
+            cmd.extend(
+                [
+                    "--input-format",
+                    "stream-json",
+                    "--output-format",
+                    "stream-json",
+                    "--model",
+                    model,
+                    "--print-timeout",
+                    "0s",
+                ]
+            )
+            if self.settings.agy_enable_sandbox:
+                cmd.append("--sandbox")
+            if disable_slash_commands:
+                cmd.append("--disable-slash-commands")
+            return cmd
+
         if compact_prompt is not None:
             if conversation_id:
                 cmd.extend(["-r", conversation_id])
@@ -705,6 +800,137 @@ class AgyRunner:
         if disable_slash_commands and compact_prompt is None:
             cmd.append("--disable-slash-commands")
         return cmd
+
+    @staticmethod
+    def _is_worker_alive(worker: _PersistentWorker) -> bool:
+        return (
+            worker.proc.returncode is None
+            and worker.proc.stdin is not None
+            and not worker.proc.stdin.is_closing()
+            and worker.proc.stdout is not None
+        )
+
+    @staticmethod
+    def _cancel_idle_timer(worker: _PersistentWorker) -> None:
+        timer = worker.idle_timer
+        worker.idle_timer = None
+        current = asyncio.current_task()
+        if timer is not None and timer is not current and not timer.done():
+            timer.cancel()
+
+    def _arm_idle_timer(self, worker: _PersistentWorker) -> None:
+        self._cancel_idle_timer(worker)
+        ttl = float(self.settings.agy_session_idle_ttl_seconds)
+        if ttl <= 0:
+            return
+        worker.idle_timer = asyncio.create_task(
+            self._idle_evict(worker.session_key, worker, ttl),
+            name=f"agy-idle-{worker.session_key}",
+        )
+
+    async def _idle_evict(self, session_key: str, worker: _PersistentWorker, ttl: float) -> None:
+        try:
+            await asyncio.sleep(ttl)
+        except asyncio.CancelledError:
+            return
+        if worker.idle_timer is asyncio.current_task():
+            worker.idle_timer = None
+        if self._workers.get(session_key) is not worker or worker.busy:
+            return
+        chat_lock = self._get_chat_lock(session_key)
+        if chat_lock.locked():
+            return
+        async with chat_lock:
+            if self._workers.get(session_key) is not worker or worker.busy:
+                return
+            self._workers.pop(session_key, None)
+            await self._close_worker(worker, force=False)
+
+    async def _close_worker(self, worker: _PersistentWorker, *, force: bool = False) -> None:
+        self._cancel_idle_timer(worker)
+        proc = worker.proc
+        if proc.returncode is None:
+            if not force and proc.stdin is not None:
+                try:
+                    if not proc.stdin.is_closing():
+                        proc.stdin.close()
+                    await asyncio.wait_for(proc.wait(), timeout=3.0)
+                except Exception:
+                    pass
+            if proc.returncode is None:
+                self._signal_process(proc, force=False)
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=2.0)
+                except TimeoutError:
+                    self._signal_process(proc, force=True)
+                    try:
+                        await asyncio.wait_for(proc.wait(), timeout=2.0)
+                    except Exception:
+                        pass
+        if worker.stderr_task is not None:
+            if not worker.stderr_task.done():
+                try:
+                    await asyncio.wait_for(worker.stderr_task, timeout=1.0)
+                except Exception:
+                    worker.stderr_task.cancel()
+                    try:
+                        await worker.stderr_task
+                    except BaseException:
+                        pass
+
+    def _evict_worker_sync(self, session_key: str) -> None:
+        worker = self._workers.pop(session_key, None)
+        if worker is None:
+            return
+        self._cancel_idle_timer(worker)
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        if loop is not None and not loop.is_closed():
+            task = loop.create_task(self._close_worker(worker, force=False))
+            self._closing_tasks.add(task)
+            task.add_done_callback(self._closing_tasks.discard)
+        else:
+            if worker.proc.stdin is not None and not worker.proc.stdin.is_closing():
+                try:
+                    worker.proc.stdin.close()
+                except Exception:
+                    pass
+            self._signal_process(worker.proc, force=False)
+            if worker.stderr_task is not None and not worker.stderr_task.done():
+                worker.stderr_task.cancel()
+
+    async def _evict_worker(self, session_key: str, *, force: bool = False) -> None:
+        worker = self._workers.pop(session_key, None)
+        if worker is not None:
+            await self._close_worker(worker, force=force)
+
+    async def _evict_lru_idle_worker_if_needed(self, exclude_session_key: str) -> bool:
+        max_workers = max(1, int(self.settings.agy_max_persistent_sessions))
+        while len(self._workers) >= max_workers:
+            candidate: _PersistentWorker | None = None
+            for key, worker in self._workers.items():
+                if key == exclude_session_key or worker.busy:
+                    continue
+                if self._get_chat_lock(key).locked():
+                    continue
+                if candidate is None or worker.last_used_at < candidate.last_used_at:
+                    candidate = worker
+            if candidate is None:
+                return False
+            self._workers.pop(candidate.session_key, None)
+            await self._close_worker(candidate, force=False)
+        return True
+
+    async def shutdown(self) -> None:
+        """Gracefully shut down all persistent session workers and pending close tasks."""
+        workers = [self._workers.pop(key) for key in list(self._workers)]
+        for worker in workers:
+            await self._close_worker(worker, force=False)
+        if self._closing_tasks:
+            pending = list(self._closing_tasks)
+            await asyncio.gather(*pending, return_exceptions=True)
 
     async def _invoke_mock_stream_runner(
         self,
@@ -785,7 +1011,351 @@ class AgyRunner:
         else:
             raise TypeError(f"Unsupported stream_runner return type: {type(outcome).__name__}")
 
+    @staticmethod
+    async def _drain_worker_stderr(worker: _PersistentWorker) -> None:
+        if worker.proc.stderr is None:
+            return
+        try:
+            while True:
+                data = await worker.proc.stderr.read(4096)
+                if not data:
+                    break
+                text = data.decode("utf-8", errors="replace")
+                if text:
+                    worker.stderr_lines.append(text)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass
+
+    async def _spawn_agy_subprocess(
+        self,
+        *,
+        full_cmd: list[str],
+        env: dict[str, str],
+        stdin_pipe: int,
+        seen_conv_id: str | None,
+        model: str,
+        started: float,
+        upgraded_to_deep: bool,
+    ) -> tuple[asyncio.subprocess.Process | None, AgyTurnResult | None]:
+        workspace = self.settings.agy_workspace
+        cwd_str: str | None = str(workspace) if workspace.exists() else None
+        subprocess_kwargs: dict[str, Any] = {
+            "stdin": stdin_pipe,
+            "stdout": asyncio.subprocess.PIPE,
+            "stderr": asyncio.subprocess.PIPE,
+            "env": env,
+            "limit": _SUBPROCESS_STREAM_LIMIT,
+        }
+        if cwd_str is not None:
+            subprocess_kwargs["cwd"] = cwd_str
+        if os.name != "nt":
+            subprocess_kwargs["start_new_session"] = True
+
+        try:
+            proc = await asyncio.create_subprocess_exec(*full_cmd, **subprocess_kwargs)
+            return proc, None
+        except FileNotFoundError as exc:
+            missing = exc.filename or (full_cmd[0] if full_cmd else self.settings.agy_bin)
+            return None, AgyTurnResult(
+                conversation_id=seen_conv_id,
+                response="",
+                status="ERROR",
+                model=model,
+                duration_seconds=round(time.monotonic() - started, 3),
+                error=f"Required binary not found: '{missing}'",
+                upgraded_to_deep=upgraded_to_deep,
+            )
+        except Exception as exc:
+            return None, AgyTurnResult(
+                conversation_id=seen_conv_id,
+                response="",
+                status="ERROR",
+                model=model,
+                duration_seconds=round(time.monotonic() - started, 3),
+                error=f"Failed to launch agy CLI: {exc}",
+                upgraded_to_deep=upgraded_to_deep,
+            )
+
     async def _run_cli_turn(
+        self,
+        *,
+        session_key: str,
+        prompt: str,
+        model: str,
+        conversation_id: str | None,
+        disable_slash_commands: bool,
+        upgraded_to_deep: bool,
+        compact_prompt: str | None = None,
+        timeout_seconds: int | None = None,
+        on_event: Callable[[AgyStreamEvent], Awaitable[None]] | None = None,
+        use_persistent: bool = False,
+    ) -> AgyTurnResult:
+        if (
+            use_persistent
+            and self._stream_runner is None
+            and compact_prompt is None
+            and self.settings.agy_persistent_sessions
+        ):
+            return await self._run_persistent_turn(
+                session_key=session_key,
+                prompt=prompt,
+                model=model,
+                conversation_id=conversation_id,
+                disable_slash_commands=disable_slash_commands,
+                upgraded_to_deep=upgraded_to_deep,
+                timeout_seconds=timeout_seconds,
+                on_event=on_event,
+            )
+        return await self._run_oneshot_cli_turn(
+            session_key=session_key,
+            prompt=prompt,
+            model=model,
+            conversation_id=conversation_id,
+            disable_slash_commands=disable_slash_commands,
+            upgraded_to_deep=upgraded_to_deep,
+            compact_prompt=compact_prompt,
+            timeout_seconds=timeout_seconds,
+            on_event=on_event,
+        )
+
+    @staticmethod
+    async def _read_persistent_turn_events(
+        worker: _PersistentWorker,
+        acc: _TurnAccumulator,
+    ) -> None:
+        assert worker.proc.stdout is not None
+        while True:
+            raw_line = await worker.proc.stdout.readline()
+            if not raw_line:
+                break
+            line = raw_line.decode("utf-8", errors="replace")
+            if await acc.consume(line):
+                break
+
+    async def _run_persistent_turn(
+        self,
+        *,
+        session_key: str,
+        prompt: str,
+        model: str,
+        conversation_id: str | None,
+        disable_slash_commands: bool,
+        upgraded_to_deep: bool,
+        timeout_seconds: int | None = None,
+        on_event: Callable[[AgyStreamEvent], Awaitable[None]] | None = None,
+    ) -> AgyTurnResult:
+        started = time.monotonic()
+        effective_timeout = (
+            max(5, int(timeout_seconds))
+            if timeout_seconds is not None
+            else int(self.settings.agy_turn_timeout_seconds)
+        )
+        env = build_sanitized_env(self.settings)
+
+        for attempt in range(2):
+            worker = self._workers.get(session_key)
+            if worker is not None and not (
+                self._is_worker_alive(worker)
+                and worker.model == model
+                and worker.conversation_id == conversation_id
+                and worker.disable_slash_commands == disable_slash_commands
+            ):
+                await self._evict_worker(session_key, force=not self._is_worker_alive(worker))
+                worker = None
+
+            reused_worker = worker is not None
+            if worker is None:
+                has_capacity = await self._evict_lru_idle_worker_if_needed(session_key)
+                if not has_capacity:
+                    return await self._run_oneshot_cli_turn(
+                        session_key=session_key,
+                        prompt=prompt,
+                        model=model,
+                        conversation_id=conversation_id,
+                        disable_slash_commands=disable_slash_commands,
+                        upgraded_to_deep=upgraded_to_deep,
+                        timeout_seconds=timeout_seconds,
+                        on_event=on_event,
+                    )
+                raw_cmd = self._build_turn_command(
+                    model=model,
+                    conversation_id=conversation_id,
+                    disable_slash_commands=disable_slash_commands,
+                    persistent=True,
+                )
+                full_cmd = wrap_command_for_agy_user(raw_cmd, self.settings, env)
+                proc, spawn_error = await self._spawn_agy_subprocess(
+                    full_cmd=full_cmd,
+                    env=env,
+                    stdin_pipe=asyncio.subprocess.PIPE,
+                    seen_conv_id=conversation_id,
+                    model=model,
+                    started=started,
+                    upgraded_to_deep=upgraded_to_deep,
+                )
+                if spawn_error is not None:
+                    return spawn_error
+                assert proc is not None
+                worker = _PersistentWorker(
+                    session_key=session_key,
+                    proc=proc,
+                    model=model,
+                    conversation_id=conversation_id,
+                    disable_slash_commands=disable_slash_commands,
+                )
+                worker.stderr_task = asyncio.create_task(
+                    self._drain_worker_stderr(worker),
+                    name=f"agy-stderr-{session_key}",
+                )
+                self._workers[session_key] = worker
+
+            self._cancel_idle_timer(worker)
+            worker.busy = True
+            worker.last_used_at = time.monotonic()
+            worker.stderr_lines.clear()
+            self._cancelled_chats.discard(session_key)
+            self._active_procs[session_key] = worker.proc
+
+            acc = _TurnAccumulator(
+                session_key=session_key,
+                seen_conv_id=conversation_id or worker.conversation_id,
+                on_event=on_event,
+            )
+            timed_out = False
+
+            try:
+                payload_line = (
+                    json.dumps(
+                        {"event": "user", "message": {"content": prompt}},
+                        ensure_ascii=False,
+                    )
+                    + "\n"
+                )
+                assert worker.proc.stdin is not None
+                worker.proc.stdin.write(payload_line.encode("utf-8"))
+                await worker.proc.stdin.drain()
+                await asyncio.wait_for(
+                    self._read_persistent_turn_events(worker, acc),
+                    timeout=effective_timeout,
+                )
+            except TimeoutError:
+                timed_out = True
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
+            finally:
+                if self._active_procs.get(session_key) is worker.proc:
+                    self._active_procs.pop(session_key, None)
+                worker.busy = False
+
+            was_cancelled = session_key in self._cancelled_chats
+            self._cancelled_chats.discard(session_key)
+
+            if timed_out:
+                if self._workers.get(session_key) is worker:
+                    self._workers.pop(session_key, None)
+                await self._close_worker(worker, force=True)
+                return AgyTurnResult(
+                    conversation_id=acc.seen_conv_id,
+                    response="".join(acc.text_chunks).strip(),
+                    status="ERROR",
+                    model=model,
+                    context_tokens=acc.last_context_tokens,
+                    duration_seconds=round(time.monotonic() - started, 3),
+                    error=f"agy CLI timed out after {effective_timeout}s",
+                    upgraded_to_deep=upgraded_to_deep,
+                )
+
+            if acc.result_payload is None:
+                if self._workers.get(session_key) is worker:
+                    self._workers.pop(session_key, None)
+                await self._close_worker(worker, force=True)
+                if reused_worker and attempt == 0 and not was_cancelled and not acc.saw_activity:
+                    logger.warning(
+                        "Persistent agy worker for %s exited before producing output; respawning once",
+                        session_key,
+                    )
+                    continue
+                stderr_text = "".join(worker.stderr_lines).strip()
+                return self._build_turn_result(
+                    result_payload=None,
+                    fallback_conv_id=acc.seen_conv_id,
+                    fallback_text="".join(acc.text_chunks),
+                    model=model,
+                    elapsed=time.monotonic() - started,
+                    upgraded_to_deep=upgraded_to_deep,
+                    returncode=worker.proc.returncode if worker.proc.returncode is not None else -1,
+                    stderr_text=stderr_text,
+                    was_cancelled=was_cancelled,
+                    context_tokens=acc.last_context_tokens,
+                )
+
+            turn_elapsed = time.monotonic() - started
+            raw_usage = acc.result_payload.get("usage")
+            usage = raw_usage if isinstance(raw_usage, dict) else {}
+            raw_in = int(usage.get("input_tokens") or 0)
+            raw_out = int(usage.get("output_tokens") or 0)
+            raw_tot = int(usage.get("total_tokens") or 0)
+            turn_in = (
+                raw_in - worker.cumulative_input_tokens
+                if raw_in >= worker.cumulative_input_tokens
+                else raw_in
+            )
+            turn_out = (
+                raw_out - worker.cumulative_output_tokens
+                if raw_out >= worker.cumulative_output_tokens
+                else raw_out
+            )
+            turn_tot = (
+                raw_tot - worker.cumulative_total_tokens
+                if raw_tot >= worker.cumulative_total_tokens
+                else raw_tot
+            )
+            stderr_text = "".join(worker.stderr_lines).strip()
+            result = self._build_turn_result(
+                result_payload=acc.result_payload,
+                fallback_conv_id=acc.seen_conv_id,
+                fallback_text="".join(acc.text_chunks),
+                model=model,
+                elapsed=turn_elapsed,
+                upgraded_to_deep=upgraded_to_deep,
+                returncode=worker.proc.returncode if worker.proc.returncode is not None else 0,
+                stderr_text=stderr_text,
+                was_cancelled=was_cancelled,
+                context_tokens=acc.last_context_tokens,
+                duration_override=round(turn_elapsed, 3),
+                usage_override={
+                    "input_tokens": turn_in,
+                    "output_tokens": turn_out,
+                    "total_tokens": turn_tot,
+                },
+                num_turns_override=1,
+            )
+
+            if (
+                result.status == "SUCCESS"
+                and not was_cancelled
+                and self._workers.get(session_key) is worker
+                and self._is_worker_alive(worker)
+            ):
+                worker.cumulative_input_tokens = raw_in
+                worker.cumulative_output_tokens = raw_out
+                worker.cumulative_total_tokens = raw_tot
+                worker.conversation_id = result.conversation_id or worker.conversation_id
+                worker.turns_completed += 1
+                worker.last_used_at = time.monotonic()
+                self._workers[session_key] = self._workers.pop(session_key)
+                self._arm_idle_timer(worker)
+            else:
+                if self._workers.get(session_key) is worker:
+                    self._workers.pop(session_key, None)
+                await self._close_worker(worker, force=not self._is_worker_alive(worker))
+            return result
+
+        raise AssertionError("Unreachable persistent worker loop exit")
+
+    async def _run_oneshot_cli_turn(
         self,
         *,
         session_key: str,
@@ -811,39 +1381,16 @@ class AgyRunner:
             disable_slash_commands=disable_slash_commands,
             compact_prompt=compact_prompt,
             timeout_seconds=effective_timeout,
+            persistent=False,
         )
         full_cmd = wrap_command_for_agy_user(raw_cmd, self.settings, env)
         workspace = self.settings.agy_workspace
 
-        seen_conv_id: str | None = conversation_id
-        text_chunks: list[str] = []
-        result_payload: dict[str, Any] | None = None
-        last_context_tokens = 0
-
-        async def _emit(ev: AgyStreamEvent) -> None:
-            if on_event is None:
-                return
-            try:
-                await on_event(ev)
-            except Exception as exc:
-                logger.warning("on_event callback failed for session %s: %s", session_key, exc)
-
-        async def _consume_item(item: str | dict[str, Any] | AgyStreamEvent) -> None:
-            nonlocal seen_conv_id, result_payload, last_context_tokens
-            event, res = parse_stream_json_item(item)
-            if event is None:
-                return
-            if event.conversation_id:
-                seen_conv_id = event.conversation_id
-            if event.text_delta:
-                text_chunks.append(event.text_delta)
-            if event.event_type == "step_update" and event.step_type == "agent_response":
-                step_context = event.input_tokens + event.cache_read_tokens
-                if step_context > 0:
-                    last_context_tokens = step_context
-            if res is not None:
-                result_payload = res
-            await _emit(event)
+        acc = _TurnAccumulator(
+            session_key=session_key,
+            seen_conv_id=conversation_id,
+            on_event=on_event,
+        )
 
         if self._stream_runner is not None:
             try:
@@ -856,72 +1403,48 @@ class AgyRunner:
                     model=model,
                     conversation_id=conversation_id,
                 ):
-                    await _consume_item(item)
+                    await acc.consume(item)
             except Exception as exc:
                 return AgyTurnResult(
-                    conversation_id=seen_conv_id,
-                    response="".join(text_chunks).strip(),
+                    conversation_id=acc.seen_conv_id,
+                    response="".join(acc.text_chunks).strip(),
                     status="ERROR",
                     model=model,
-                    context_tokens=last_context_tokens,
+                    context_tokens=acc.last_context_tokens,
                     duration_seconds=round(time.monotonic() - started, 3),
                     error=str(exc),
                     upgraded_to_deep=upgraded_to_deep,
                 )
 
             return self._build_turn_result(
-                result_payload=result_payload,
-                fallback_conv_id=seen_conv_id,
-                fallback_text="".join(text_chunks),
+                result_payload=acc.result_payload,
+                fallback_conv_id=acc.seen_conv_id,
+                fallback_text="".join(acc.text_chunks),
                 model=model,
                 elapsed=time.monotonic() - started,
                 upgraded_to_deep=upgraded_to_deep,
                 returncode=0,
                 stderr_text="",
                 was_cancelled=False,
-                context_tokens=last_context_tokens,
+                context_tokens=acc.last_context_tokens,
             )
 
-        # Real subprocess execution
-        cwd_str: str | None = str(workspace) if workspace.exists() else None
-        subprocess_kwargs: dict[str, Any] = {
-            "stdin": asyncio.subprocess.PIPE
+        # Real one-shot subprocess execution
+        self._cancelled_chats.discard(session_key)
+        proc, spawn_error = await self._spawn_agy_subprocess(
+            full_cmd=full_cmd,
+            env=env,
+            stdin_pipe=asyncio.subprocess.PIPE
             if compact_prompt is None
             else asyncio.subprocess.DEVNULL,
-            "stdout": asyncio.subprocess.PIPE,
-            "stderr": asyncio.subprocess.PIPE,
-            "env": env,
-            "limit": _SUBPROCESS_STREAM_LIMIT,
-        }
-        if cwd_str is not None:
-            subprocess_kwargs["cwd"] = cwd_str
-        if os.name != "nt":
-            subprocess_kwargs["start_new_session"] = True
-
-        self._cancelled_chats.discard(session_key)
-        try:
-            proc = await asyncio.create_subprocess_exec(*full_cmd, **subprocess_kwargs)
-        except FileNotFoundError as exc:
-            missing = exc.filename or (full_cmd[0] if full_cmd else self.settings.agy_bin)
-            return AgyTurnResult(
-                conversation_id=seen_conv_id,
-                response="",
-                status="ERROR",
-                model=model,
-                duration_seconds=round(time.monotonic() - started, 3),
-                error=f"Required binary not found: '{missing}'",
-                upgraded_to_deep=upgraded_to_deep,
-            )
-        except Exception as exc:
-            return AgyTurnResult(
-                conversation_id=seen_conv_id,
-                response="",
-                status="ERROR",
-                model=model,
-                duration_seconds=round(time.monotonic() - started, 3),
-                error=f"Failed to launch agy CLI: {exc}",
-                upgraded_to_deep=upgraded_to_deep,
-            )
+            seen_conv_id=acc.seen_conv_id,
+            model=model,
+            started=started,
+            upgraded_to_deep=upgraded_to_deep,
+        )
+        if spawn_error is not None:
+            return spawn_error
+        assert proc is not None
 
         self._active_procs[session_key] = proc
         stderr_chunks: list[bytes] = []
@@ -938,7 +1461,6 @@ class AgyRunner:
         stderr_task = asyncio.create_task(_drain_stderr())
 
         async def _stream_stdout() -> None:
-            nonlocal seen_conv_id, result_payload
             if compact_prompt is None and proc.stdin is not None:
                 try:
                     proc.stdin.write(prompt.encode("utf-8"))
@@ -953,7 +1475,7 @@ class AgyRunner:
                     if not raw_line:
                         break
                     line = raw_line.decode("utf-8", errors="replace")
-                    await _consume_item(line)
+                    await acc.consume(line)
 
             await proc.wait()
 
@@ -986,27 +1508,27 @@ class AgyRunner:
 
         if timed_out:
             return AgyTurnResult(
-                conversation_id=seen_conv_id,
-                response="".join(text_chunks).strip(),
+                conversation_id=acc.seen_conv_id,
+                response="".join(acc.text_chunks).strip(),
                 status="ERROR",
                 model=model,
-                context_tokens=last_context_tokens,
+                context_tokens=acc.last_context_tokens,
                 duration_seconds=round(time.monotonic() - started, 3),
                 error=f"agy CLI timed out after {effective_timeout}s",
                 upgraded_to_deep=upgraded_to_deep,
             )
 
         return self._build_turn_result(
-            result_payload=result_payload,
-            fallback_conv_id=seen_conv_id,
-            fallback_text="".join(text_chunks),
+            result_payload=acc.result_payload,
+            fallback_conv_id=acc.seen_conv_id,
+            fallback_text="".join(acc.text_chunks),
             model=model,
             elapsed=time.monotonic() - started,
             upgraded_to_deep=upgraded_to_deep,
             returncode=proc.returncode if proc.returncode is not None else -1,
             stderr_text=stderr_text,
             was_cancelled=was_cancelled,
-            context_tokens=last_context_tokens,
+            context_tokens=acc.last_context_tokens,
         )
 
     @staticmethod
@@ -1022,11 +1544,17 @@ class AgyRunner:
         stderr_text: str,
         was_cancelled: bool,
         context_tokens: int = 0,
+        duration_override: float | None = None,
+        usage_override: dict[str, int] | None = None,
+        num_turns_override: int | None = None,
     ) -> AgyTurnResult:
         if result_payload is not None:
-            usage = result_payload.get("usage")
-            if not isinstance(usage, dict):
-                usage = {}
+            raw_usage = result_payload.get("usage")
+            usage = (
+                usage_override
+                if usage_override is not None
+                else (raw_usage if isinstance(raw_usage, dict) else {})
+            )
             conv_id = result_payload.get("conversation_id") or fallback_conv_id
             status = str(
                 result_payload.get("status") or ("INTERRUPTED" if was_cancelled else "SUCCESS")
@@ -1042,6 +1570,16 @@ class AgyRunner:
             error_text = str(error_val).strip() if error_val else None
             if not error_text and status not in {"SUCCESS", "OK"} and stderr_text:
                 error_text = stderr_text[:500]
+            duration = (
+                duration_override
+                if duration_override is not None
+                else float(result_payload.get("duration_seconds") or round(elapsed, 3))
+            )
+            num_turns = (
+                num_turns_override
+                if num_turns_override is not None
+                else int(result_payload.get("num_turns") or 1)
+            )
             return AgyTurnResult(
                 conversation_id=str(conv_id) if conv_id else None,
                 response=response_text.strip(),
@@ -1051,8 +1589,8 @@ class AgyRunner:
                 output_tokens=int(usage.get("output_tokens") or 0),
                 total_tokens=int(usage.get("total_tokens") or 0),
                 context_tokens=context_tokens,
-                num_turns=int(result_payload.get("num_turns") or 1),
-                duration_seconds=float(result_payload.get("duration_seconds") or round(elapsed, 3)),
+                num_turns=num_turns,
+                duration_seconds=duration,
                 error=error_text,
                 upgraded_to_deep=upgraded_to_deep,
             )
@@ -1147,6 +1685,10 @@ class AgyRunner:
 
             async with self._interactive_semaphore:
                 with self._track_active_session(session_key, interactive=True):
+                    is_one_off_model = bool(model_override) or upgraded_to_deep
+                    use_persistent = self.settings.agy_persistent_sessions and not is_one_off_model
+                    if not use_persistent:
+                        await self._evict_worker(session_key, force=False)
                     result = await self._run_cli_turn(
                         session_key=session_key,
                         prompt=prompt,
@@ -1156,6 +1698,7 @@ class AgyRunner:
                         upgraded_to_deep=upgraded_to_deep,
                         timeout_seconds=timeout_seconds,
                         on_event=on_event,
+                        use_persistent=use_persistent,
                     )
 
             if result.conversation_id:
@@ -1196,6 +1739,7 @@ class AgyRunner:
             compact_text = (
                 f"/compact {instructions.strip()}" if instructions.strip() else "/compact"
             )
+            await self._evict_worker(session_key, force=False)
             async with self._background_semaphore:
                 with self._track_active_session(session_key, interactive=False):
                     result = await self._run_cli_turn(

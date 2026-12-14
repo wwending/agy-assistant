@@ -69,6 +69,9 @@ class Settings(BaseSettings):
     agy_interactive_concurrency: int = 2
     agy_background_concurrency: int = 1
     agy_enable_sandbox: bool = True
+    agy_persistent_sessions: bool = True
+    agy_session_idle_ttl_seconds: float = 1200.0
+    agy_max_persistent_sessions: int = 2
     morning_brief_enabled: bool = True
     morning_brief_time: str = "08:30"
     morning_brief_target_session_keys: str = ""
