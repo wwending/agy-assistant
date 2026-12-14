@@ -597,6 +597,7 @@ print(json.dumps({
         agy_workspace=workspace,
         http_proxy="http://127.0.0.1:7890",
         agy_turn_timeout_seconds=30,
+        agy_persistent_sessions=False,
     )
     runner = AgyRunner(settings)
     runner.init_db()
@@ -644,3 +645,445 @@ time.sleep(30)
 
     # Calling cancel_chat when idle returns False
     assert await runner.cancel_chat(1002) is False
+
+
+def _write_fake_persistent_agy(tmp_path: Path) -> Path:
+    script = tmp_path / "fake_persistent_agy.py"
+    script.write_text(
+        """
+import json, os, sys, time
+
+args = sys.argv[1:]
+log_path = os.environ["FAKE_AGY_LOG"]
+
+def _arg_val(flag: str):
+    if flag in args:
+        idx = args.index(flag)
+        if idx + 1 < len(args):
+            return args[idx + 1]
+    return None
+
+conv_id = _arg_val("--conversation") or _arg_val("-r") or f"conv-pid-{os.getpid()}"
+model = _arg_val("--model") or "unknown"
+is_persistent = _arg_val("--input-format") == "stream-json"
+compact_prompt = _arg_val("-p")
+
+for forbidden in (
+    "TELEGRAM_BOT_TOKEN",
+    "WEB_PASSWORD",
+    "SESSION_SECRET",
+    "MCP_BEARER_TOKEN",
+    "QQ_BOT_APP_ID",
+    "QQ_BOT_APP_SECRET",
+):
+    if forbidden in os.environ:
+        sys.stderr.write(f"LEAKED:{forbidden}\\n")
+        sys.exit(99)
+
+with open(log_path, "a", encoding="utf-8") as fh:
+    fh.write(json.dumps({
+        "event": "spawn",
+        "pid": os.getpid(),
+        "persistent": is_persistent,
+        "conversation_id": conv_id,
+        "model": model,
+        "compact_prompt": compact_prompt,
+        "args": args,
+    }) + "\\n")
+
+if compact_prompt is not None:
+    print(json.dumps({
+        "event": "step_update",
+        "step_update": {
+            "conversation_id": conv_id,
+            "step_type": "agent_response",
+            "state": "DONE",
+            "usage": {"input_tokens": 1000, "cache_read_tokens": 4000},
+        },
+    }), flush=True)
+    print(json.dumps({
+        "event": "result",
+        "result": {
+            "conversation_id": conv_id,
+            "status": "SUCCESS",
+            "response": "compacted-ok",
+            "num_turns": 1,
+            "duration_seconds": 0.2,
+            "usage": {"input_tokens": 1000, "output_tokens": 50, "total_tokens": 1050},
+        },
+    }), flush=True)
+    sys.exit(0)
+
+if not is_persistent:
+    prompt = sys.stdin.read()
+    print(json.dumps({"event": "init", "conversation_id": conv_id}), flush=True)
+    print(json.dumps({
+        "event": "step_update",
+        "step_update": {
+            "conversation_id": conv_id,
+            "step_type": "agent_response",
+            "state": "DONE",
+            "text_delta": f"oneshot:{model}:{prompt.strip()}",
+            "usage": {"input_tokens": 300, "cache_read_tokens": 700},
+        },
+    }), flush=True)
+    print(json.dumps({
+        "event": "result",
+        "result": {
+            "conversation_id": conv_id,
+            "status": "SUCCESS",
+            "response": f"oneshot:{model}:{prompt.strip()}",
+            "num_turns": 1,
+            "duration_seconds": 0.3,
+            "usage": {"input_tokens": 300, "output_tokens": 30, "total_tokens": 330},
+        },
+    }), flush=True)
+    sys.exit(0)
+
+# Persistent stream-json mode: emit init ONCE on startup
+print(json.dumps({"event": "init", "conversation_id": conv_id}), flush=True)
+cum_in = 0
+cum_out = 0
+cum_tot = 0
+turn_idx = 0
+crash_marker = os.environ.get("FAKE_AGY_CRASH_ONCE_FILE")
+
+while True:
+    raw = sys.stdin.readline()
+    if not raw:
+        break
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    assert msg.get("event") == "user", f"Unexpected event: {msg}"
+    content = msg["message"]["content"]
+    if content.startswith("/"):
+        print(json.dumps({
+            "event": "result",
+            "result": {
+                "conversation_id": conv_id,
+                "status": "ERROR",
+                "response": "",
+                "error": "slash command unsupported in stream-json",
+            },
+        }), flush=True)
+        sys.exit(2)
+
+    if crash_marker and os.path.exists(crash_marker):
+        os.remove(crash_marker)
+        sys.stderr.write("simulated crash before output\\n")
+        sys.exit(1)
+
+    if content.startswith("[SLEEP:"):
+        secs = float(content.split(":", 1)[1].rstrip("]"))
+        print(json.dumps({
+            "event": "step_update",
+            "step_update": {"conversation_id": conv_id, "step_type": "tool", "state": "ACTIVE"},
+        }), flush=True)
+        time.sleep(secs)
+
+    turn_idx += 1
+    turn_in = 1000 + turn_idx * 100
+    turn_out = 50 + turn_idx * 10
+    turn_tot = turn_in + turn_out
+    cum_in += turn_in
+    cum_out += turn_out
+    cum_tot += turn_tot
+
+    with open(log_path, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps({
+            "event": "turn",
+            "pid": os.getpid(),
+            "turn": turn_idx,
+            "model": model,
+            "prompt": content,
+        }) + "\\n")
+
+    reply = f"pid={os.getpid()}|turn={turn_idx}|model={model}|{content}"
+    print(json.dumps({
+        "event": "step_update",
+        "step_update": {
+            "conversation_id": conv_id,
+            "step_type": "agent_response",
+            "state": "DONE",
+            "text_delta": reply,
+            "usage": {"input_tokens": turn_in, "cache_read_tokens": 5000},
+        },
+    }), flush=True)
+    # Intentionally emit cumulative usage & inflated cumulative duration_seconds
+    print(json.dumps({
+        "event": "result",
+        "result": {
+            "conversation_id": conv_id,
+            "status": "SUCCESS",
+            "response": reply,
+            "num_turns": turn_idx,
+            "duration_seconds": 999.5,
+            "usage": {
+                "input_tokens": cum_in,
+                "output_tokens": cum_out,
+                "total_tokens": cum_tot,
+            },
+        },
+    }), flush=True)
+""".strip()
+        + "\n",
+        encoding="utf-8",
+    )
+    return script
+
+
+def _make_persistent_runner(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    script: Path,
+    log_path: Path,
+    *,
+    idle_ttl: float = 1200.0,
+    max_workers: int = 2,
+    timeout_seconds: int = 10,
+) -> AgyRunner:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("FAKE_AGY_LOG", str(log_path))
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        agy_bin=sys.executable,
+        agy_user="",
+        agy_workspace=workspace,
+        agy_chat_model="gemini-4-neon-medium",
+        agy_deep_model="gemini-4-neon-high",
+        agy_turn_timeout_seconds=timeout_seconds,
+        agy_persistent_sessions=True,
+        agy_session_idle_ttl_seconds=idle_ttl,
+        agy_max_persistent_sessions=max_workers,
+    )
+    runner = AgyRunner(settings)
+    runner.init_db()
+    orig_build = runner._build_turn_command
+
+    def _patched_build_turn_command(**kwargs: Any) -> list[str]:
+        cmd = orig_build(**kwargs)
+        return [sys.executable, str(script), *cmd[1:]]
+
+    monkeypatch.setattr(runner, "_build_turn_command", _patched_build_turn_command)
+    return runner
+
+
+def _read_fake_log(log_path: Path) -> list[dict[str, Any]]:
+    if not log_path.exists():
+        return []
+    return [
+        json.loads(line)
+        for line in log_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+
+
+async def test_persistent_worker_reuses_process_and_computes_per_turn_deltas(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "secret-tg")
+    monkeypatch.setenv("QQ_BOT_APP_SECRET", "secret-qq")
+    script = _write_fake_persistent_agy(tmp_path)
+    log_path = tmp_path / "fake.jsonl"
+    runner = _make_persistent_runner(tmp_path, monkeypatch, script, log_path)
+
+    events_t1: list[str] = []
+    events_t2: list[str] = []
+    try:
+        r1 = await runner.run_turn(
+            "qq:c2c:u1",
+            "hello one",
+            on_event=lambda ev: _append_event(events_t1, ev.event_type),
+        )
+        r2 = await runner.run_turn(
+            "qq:c2c:u1",
+            "hello two",
+            on_event=lambda ev: _append_event(events_t2, ev.event_type),
+        )
+        assert r1.status == "SUCCESS"
+        assert r2.status == "SUCCESS"
+        assert r1.conversation_id == r2.conversation_id
+        assert events_t1 == ["init", "step_update", "result"]
+        assert events_t2 == ["step_update", "result"]
+
+        spawns = [e for e in _read_fake_log(log_path) if e["event"] == "spawn"]
+        turns = [e for e in _read_fake_log(log_path) if e["event"] == "turn"]
+        assert len(spawns) == 1
+        assert spawns[0]["persistent"] is True
+        assert [t["pid"] for t in turns] == [spawns[0]["pid"], spawns[0]["pid"]]
+
+        # Must compute per-turn deltas & wall-clock duration rather than cumulative values
+        assert r1.input_tokens == 1100
+        assert r2.input_tokens == 1200
+        assert r2.output_tokens == 70
+        assert r2.total_tokens == 1270
+        assert r1.duration_seconds < 5.0
+        assert r2.duration_seconds < 5.0
+        assert r2.context_tokens == 6200
+        assert runner.get_session("qq:c2c:u1").last_input_tokens == 6200
+    finally:
+        await runner.shutdown()
+
+
+async def _append_event(target: list[str], event_type: str) -> None:
+    target.append(event_type)
+
+
+async def test_persistent_worker_idle_ttl_evicts_and_resumes_conversation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    script = _write_fake_persistent_agy(tmp_path)
+    log_path = tmp_path / "fake.jsonl"
+    runner = _make_persistent_runner(tmp_path, monkeypatch, script, log_path, idle_ttl=0.15)
+    try:
+        r1 = await runner.run_turn("qq:c2c:u1", "first")
+        assert r1.status == "SUCCESS"
+        assert len(runner._workers) == 1
+
+        await asyncio.sleep(0.35)
+        assert len(runner._workers) == 0
+
+        r2 = await runner.run_turn("qq:c2c:u1", "second")
+        assert r2.status == "SUCCESS"
+        spawns = [e for e in _read_fake_log(log_path) if e["event"] == "spawn"]
+        assert len(spawns) == 2
+        assert spawns[1]["pid"] != spawns[0]["pid"]
+        assert "--conversation" in spawns[1]["args"]
+        assert r1.conversation_id in spawns[1]["args"]
+    finally:
+        await runner.shutdown()
+
+
+async def test_persistent_worker_lru_eviction_and_busy_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    script = _write_fake_persistent_agy(tmp_path)
+    log_path = tmp_path / "fake.jsonl"
+    runner = _make_persistent_runner(tmp_path, monkeypatch, script, log_path, max_workers=1)
+    try:
+        r1 = await runner.run_turn("qq:c2c:u1", "alpha")
+        assert r1.status == "SUCCESS"
+        assert list(runner._workers) == ["qq:c2c:u1"]
+
+        # Starting a second session evicts the idle first worker due to max_workers=1
+        r2 = await runner.run_turn("telegram:99", "beta")
+        assert r2.status == "SUCCESS"
+        assert list(runner._workers) == ["telegram:99"]
+
+        # If all worker slots are busy with an active turn, overflow falls back to one-shot
+        busy_started = asyncio.Event()
+
+        async def _on_ev(ev: AgyStreamEvent) -> None:
+            if ev.event_type == "step_update":
+                busy_started.set()
+
+        t_busy = asyncio.create_task(runner.run_turn("telegram:99", "[SLEEP:0.4]", on_event=_on_ev))
+        await asyncio.wait_for(busy_started.wait(), timeout=3.0)
+
+        r_overflow = await runner.run_turn("qq:c2c:u2", "gamma")
+        assert r_overflow.status == "SUCCESS"
+        assert r_overflow.response.startswith("oneshot:")
+        assert (await asyncio.wait_for(t_busy, timeout=5.0)).status == "SUCCESS"
+    finally:
+        await runner.shutdown()
+
+
+async def test_persistent_worker_reset_set_model_deep_and_compact_eviction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    script = _write_fake_persistent_agy(tmp_path)
+    log_path = tmp_path / "fake.jsonl"
+    runner = _make_persistent_runner(tmp_path, monkeypatch, script, log_path)
+    try:
+        r1 = await runner.run_turn("qq:c2c:u1", "normal 1")
+        pid1 = _read_fake_log(log_path)[-1]["pid"]
+
+        # /model switch evicts old worker and spawns with new model
+        runner.set_model("qq:c2c:u1", "flash")
+        r2 = await runner.run_turn("qq:c2c:u1", "after model")
+        assert r2.model == "gemini-4-hydrogen-xhigh"
+        pid2 = _read_fake_log(log_path)[-1]["pid"]
+        assert pid2 != pid1
+
+        # /deep (force_deep=True) evicts persistent worker and runs one-shot
+        r_deep = await runner.run_turn("qq:c2c:u1", "deep question", force_deep=True)
+        assert r_deep.response.startswith("oneshot:gemini-4-neon-high:")
+        assert "qq:c2c:u1" not in runner._workers
+
+        # Next normal turn spawns fresh persistent worker preserving conversation_id
+        r3 = await runner.run_turn("qq:c2c:u1", "normal 2")
+        assert r3.conversation_id == r1.conversation_id
+        assert "qq:c2c:u1" in runner._workers
+
+        # /compact evicts persistent worker before running one-shot compact
+        r_compact = await runner.compact_session("qq:c2c:u1", "keep key facts")
+        assert r_compact.status == "SUCCESS"
+        assert r_compact.response == "compacted-ok"
+        assert "qq:c2c:u1" not in runner._workers
+
+        # /new reset clears conversation_id and evicts any warm worker
+        await runner.run_turn("qq:c2c:u1", "warm again")
+        assert "qq:c2c:u1" in runner._workers
+        runner.reset_session("qq:c2c:u1")
+        assert "qq:c2c:u1" not in runner._workers
+        r_fresh = await runner.run_turn("qq:c2c:u1", "brand new")
+        assert r_fresh.conversation_id != r1.conversation_id
+    finally:
+        await runner.shutdown()
+
+
+async def test_persistent_worker_stop_timeout_crash_respawn_and_shutdown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    crash_file = tmp_path / "crash_once"
+    monkeypatch.setenv("FAKE_AGY_CRASH_ONCE_FILE", str(crash_file))
+    script = _write_fake_persistent_agy(tmp_path)
+    log_path = tmp_path / "fake.jsonl"
+    runner = _make_persistent_runner(tmp_path, monkeypatch, script, log_path, timeout_seconds=1)
+    try:
+        # 1. Idle worker does NOT make /stop return True
+        r1 = await runner.run_turn("qq:c2c:u1", "warm up")
+        assert r1.status == "SUCCESS"
+        assert await runner.cancel_chat("qq:c2c:u1") is False
+
+        # 2. Crash before output on Turn 2 auto-respawns once and succeeds
+        crash_file.write_text("1", encoding="utf-8")
+        r2 = await runner.run_turn("qq:c2c:u1", "after crash")
+        assert r2.status == "SUCCESS"
+        assert r2.conversation_id == r1.conversation_id
+        spawns = [e for e in _read_fake_log(log_path) if e["event"] == "spawn"]
+        assert len(spawns) == 2
+
+        # 3. /stop during an active persistent turn cancels & evicts worker
+        started = asyncio.Event()
+
+        async def _on_ev(ev: AgyStreamEvent) -> None:
+            if ev.event_type == "step_update":
+                started.set()
+
+        t_slow = asyncio.create_task(runner.run_turn("qq:c2c:u1", "[SLEEP:10]", on_event=_on_ev))
+        await asyncio.wait_for(started.wait(), timeout=3.0)
+        assert await runner.cancel_chat("qq:c2c:u1") is True
+        r_stop = await asyncio.wait_for(t_slow, timeout=5.0)
+        assert r_stop.status == "INTERRUPTED"
+        assert "qq:c2c:u1" not in runner._workers
+        assert await runner.cancel_chat("qq:c2c:u1") is False
+
+        # 4. Turn timeout evicts worker and returns ERROR
+        r_to = await runner.run_turn("qq:c2c:u1", "[SLEEP:3]")
+        assert r_to.status == "ERROR"
+        assert r_to.error and "timed out" in r_to.error
+        assert "qq:c2c:u1" not in runner._workers
+
+        # 5. shutdown() terminates remaining warm workers cleanly
+        r_warm = await runner.run_turn("qq:c2c:u1", "stay warm")
+        assert r_warm.status == "SUCCESS"
+        worker = runner._workers["qq:c2c:u1"]
+        await runner.shutdown()
+        assert len(runner._workers) == 0
+        assert worker.proc.returncode is not None
+    finally:
+        await runner.shutdown()

@@ -68,6 +68,10 @@ class DisabledChatBackend:
         """Return False because no AI turns execute in disabled mode."""
         return False
 
+    async def shutdown(self) -> None:
+        """No-op shutdown hook for disabled backend parity."""
+        return None
+
     async def compact_session(
         self,
         chat_id: int | str,
