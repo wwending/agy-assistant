@@ -54,8 +54,13 @@ class Settings(BaseSettings):
     agy_chat_model: str = "gemini-4-neon-medium"
     agy_deep_model: str = "gemini-4-neon-high"
     agy_routine_model: str = "gemini-4-hydrogen-xhigh"
+    agy_compact_model: str = "gemini-4-hydrogen-medium"
+    agy_cli_auto_compact_override: str = ""
     agy_turn_timeout_seconds: int = 300
+    # Legacy setting retained for `.env` backwards compatibility; auto-compaction is now native in `agy`.
     agy_compact_token_threshold: int = 80000
+    agy_interactive_concurrency: int = 2
+    agy_background_concurrency: int = 1
     agy_enable_sandbox: bool = True
     morning_brief_enabled: bool = True
     morning_brief_time: str = "08:30"

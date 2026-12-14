@@ -185,9 +185,9 @@ async def test_qq_turns_persist_and_serialize_per_session(settings: Settings) ->
     await asyncio.wait_for(started.wait(), timeout=5)
     second = asyncio.create_task(runner.run_turn(f" {QQ_USER} ", "second"))
     group = asyncio.create_task(runner.run_turn(QQ_GROUP, "group"))
-    await asyncio.sleep(0)
+    await asyncio.wait_for(group, timeout=5)
     assert runner.active_session_key == QQ_USER
-    assert calls == [(QQ_USER, "first", None)]
+    assert calls == [(QQ_USER, "first", None), (QQ_GROUP, "group", None)]
     release.set()
     assert [result.response for result in await asyncio.gather(first, second, group)] == [
         "first",
@@ -195,10 +195,7 @@ async def test_qq_turns_persist_and_serialize_per_session(settings: Settings) ->
         "group",
     ]
     assert runner.active_session_key is None
-    assert set(calls[1:]) == {
-        (QQ_USER, "second", f"conversation:{QQ_USER}"),
-        (QQ_GROUP, "group", None),
-    }
+    assert calls[2:] == [(QQ_USER, "second", f"conversation:{QQ_USER}")]
 
     reopened = AgyRunner(settings)
     persisted = {session.session_key: session for session in reopened.list_sessions()}

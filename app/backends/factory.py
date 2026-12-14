@@ -116,7 +116,7 @@ def create_backends(settings: Settings) -> tuple[str, ChatBackend, EnrichmentBac
     chat_backend = create_chat_backend(settings, resolved_backend=resolved)
     enrichment_backend = create_enrichment_backend(
         settings,
-        semaphore=chat_backend._global_semaphore,
+        semaphore=getattr(chat_backend, "_background_semaphore", chat_backend._global_semaphore),
         resolved_backend=resolved,
     )
     return resolved, chat_backend, enrichment_backend

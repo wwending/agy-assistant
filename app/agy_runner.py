@@ -107,6 +107,8 @@ class AgyStreamEvent:
     step_type: str = ""
     state: str = ""
     conversation_id: str | None = None
+    input_tokens: int = 0
+    cache_read_tokens: int = 0
     raw: dict[str, Any] | None = None
 
 
@@ -121,6 +123,7 @@ class AgyTurnResult:
     input_tokens: int = 0
     output_tokens: int = 0
     total_tokens: int = 0
+    context_tokens: int = 0
     num_turns: int = 0
     duration_seconds: float = 0.0
     error: str | None = None
@@ -213,6 +216,10 @@ def build_sanitized_env(
     env["NO_PROXY"] = "localhost,127.0.0.1,::1"
     env["no_proxy"] = "localhost,127.0.0.1,::1"
 
+    auto_compact_override = (settings.agy_cli_auto_compact_override or "").strip()
+    if auto_compact_override:
+        env["AGY_CLI_AUTO_COMPACT_OVERRIDE"] = auto_compact_override
+
     proxy = (settings.http_proxy or "").strip()
     if proxy:
         env["HTTP_PROXY"] = proxy
@@ -265,6 +272,7 @@ def wrap_command_for_agy_user(
         "LOGNAME",
         "PATH",
         "AGY_CLI_DISABLE_AUTO_UPDATE",
+        "AGY_CLI_AUTO_COMPACT_OVERRIDE",
         "NO_PROXY",
         "no_proxy",
         "HTTP_PROXY",
@@ -343,6 +351,8 @@ def parse_stream_json_item(
         step_type = str(su.get("step_type") or "")
         state = str(su.get("state") or "")
         conv_id = su.get("conversation_id") or data.get("conversation_id")
+        usage = su.get("usage")
+        usage_dict = usage if isinstance(usage, dict) else {}
         return (
             AgyStreamEvent(
                 event_type="step_update",
@@ -351,6 +361,8 @@ def parse_stream_json_item(
                 step_type=step_type,
                 state=state,
                 conversation_id=str(conv_id) if conv_id else None,
+                input_tokens=int(usage_dict.get("input_tokens") or 0),
+                cache_read_tokens=int(usage_dict.get("cache_read_tokens") or 0),
                 raw=data,
             ),
             None,
@@ -400,10 +412,47 @@ class AgyRunner:
         self._db_initialized = False
 
         self._chat_locks: dict[str, asyncio.Lock] = {}
-        self._global_semaphore = asyncio.Semaphore(1)
+        interactive_limit = max(1, int(settings.agy_interactive_concurrency))
+        background_limit = max(1, int(settings.agy_background_concurrency))
+        self._interactive_semaphore = asyncio.Semaphore(interactive_limit)
+        self._background_semaphore = asyncio.Semaphore(background_limit)
+        # Backwards-compatible alias used by Enrichment and tests.
+        self._global_semaphore = self._background_semaphore
         self._active_procs: dict[str, asyncio.subprocess.Process] = {}
         self._cancelled_chats: set[str] = set()
-        self.active_session_key: str | None = None
+        self._active_interactive_sessions: list[tuple[int, str]] = []
+        self._active_background_sessions: list[tuple[int, str]] = []
+        self._manual_active_session_key: str | None = None
+        self._active_session_seq: int = 0
+
+    @property
+    def active_session_key(self) -> str | None:
+        """Current active session key, prioritizing interactive turns over background jobs."""
+        if self._active_interactive_sessions:
+            return self._active_interactive_sessions[-1][1]
+        if self._active_background_sessions:
+            return self._active_background_sessions[-1][1]
+        return self._manual_active_session_key
+
+    @active_session_key.setter
+    def active_session_key(self, value: str | None) -> None:
+        self._manual_active_session_key = value
+
+    @contextmanager
+    def _track_active_session(self, session_key: str, *, interactive: bool) -> Iterator[None]:
+        self._active_session_seq += 1
+        token = self._active_session_seq
+        target = (
+            self._active_interactive_sessions if interactive else self._active_background_sessions
+        )
+        target.append((token, session_key))
+        try:
+            yield
+        finally:
+            for idx, (entry_token, _) in enumerate(target):
+                if entry_token == token:
+                    target.pop(idx)
+                    break
 
     @property
     def db_path(self) -> Path:
@@ -769,6 +818,7 @@ class AgyRunner:
         seen_conv_id: str | None = conversation_id
         text_chunks: list[str] = []
         result_payload: dict[str, Any] | None = None
+        last_context_tokens = 0
 
         async def _emit(ev: AgyStreamEvent) -> None:
             if on_event is None:
@@ -777,6 +827,23 @@ class AgyRunner:
                 await on_event(ev)
             except Exception as exc:
                 logger.warning("on_event callback failed for session %s: %s", session_key, exc)
+
+        async def _consume_item(item: str | dict[str, Any] | AgyStreamEvent) -> None:
+            nonlocal seen_conv_id, result_payload, last_context_tokens
+            event, res = parse_stream_json_item(item)
+            if event is None:
+                return
+            if event.conversation_id:
+                seen_conv_id = event.conversation_id
+            if event.text_delta:
+                text_chunks.append(event.text_delta)
+            if event.event_type == "step_update" and event.step_type == "agent_response":
+                step_context = event.input_tokens + event.cache_read_tokens
+                if step_context > 0:
+                    last_context_tokens = step_context
+            if res is not None:
+                result_payload = res
+            await _emit(event)
 
         if self._stream_runner is not None:
             try:
@@ -789,22 +856,14 @@ class AgyRunner:
                     model=model,
                     conversation_id=conversation_id,
                 ):
-                    event, res = parse_stream_json_item(item)
-                    if event is None:
-                        continue
-                    if event.conversation_id:
-                        seen_conv_id = event.conversation_id
-                    if event.text_delta:
-                        text_chunks.append(event.text_delta)
-                    if res is not None:
-                        result_payload = res
-                    await _emit(event)
+                    await _consume_item(item)
             except Exception as exc:
                 return AgyTurnResult(
                     conversation_id=seen_conv_id,
                     response="".join(text_chunks).strip(),
                     status="ERROR",
                     model=model,
+                    context_tokens=last_context_tokens,
                     duration_seconds=round(time.monotonic() - started, 3),
                     error=str(exc),
                     upgraded_to_deep=upgraded_to_deep,
@@ -820,6 +879,7 @@ class AgyRunner:
                 returncode=0,
                 stderr_text="",
                 was_cancelled=False,
+                context_tokens=last_context_tokens,
             )
 
         # Real subprocess execution
@@ -893,16 +953,7 @@ class AgyRunner:
                     if not raw_line:
                         break
                     line = raw_line.decode("utf-8", errors="replace")
-                    event, res = parse_stream_json_item(line)
-                    if event is None:
-                        continue
-                    if event.conversation_id:
-                        seen_conv_id = event.conversation_id
-                    if event.text_delta:
-                        text_chunks.append(event.text_delta)
-                    if res is not None:
-                        result_payload = res
-                    await _emit(event)
+                    await _consume_item(line)
 
             await proc.wait()
 
@@ -939,6 +990,7 @@ class AgyRunner:
                 response="".join(text_chunks).strip(),
                 status="ERROR",
                 model=model,
+                context_tokens=last_context_tokens,
                 duration_seconds=round(time.monotonic() - started, 3),
                 error=f"agy CLI timed out after {effective_timeout}s",
                 upgraded_to_deep=upgraded_to_deep,
@@ -954,6 +1006,7 @@ class AgyRunner:
             returncode=proc.returncode if proc.returncode is not None else -1,
             stderr_text=stderr_text,
             was_cancelled=was_cancelled,
+            context_tokens=last_context_tokens,
         )
 
     @staticmethod
@@ -968,6 +1021,7 @@ class AgyRunner:
         returncode: int,
         stderr_text: str,
         was_cancelled: bool,
+        context_tokens: int = 0,
     ) -> AgyTurnResult:
         if result_payload is not None:
             usage = result_payload.get("usage")
@@ -996,6 +1050,7 @@ class AgyRunner:
                 input_tokens=int(usage.get("input_tokens") or 0),
                 output_tokens=int(usage.get("output_tokens") or 0),
                 total_tokens=int(usage.get("total_tokens") or 0),
+                context_tokens=context_tokens,
                 num_turns=int(result_payload.get("num_turns") or 1),
                 duration_seconds=float(result_payload.get("duration_seconds") or round(elapsed, 3)),
                 error=error_text,
@@ -1008,6 +1063,7 @@ class AgyRunner:
                 response=fallback_text.strip(),
                 status="INTERRUPTED",
                 model=model,
+                context_tokens=context_tokens,
                 duration_seconds=round(elapsed, 3),
                 error="Cancelled by user",
                 upgraded_to_deep=upgraded_to_deep,
@@ -1020,6 +1076,7 @@ class AgyRunner:
                 response=fallback_text.strip(),
                 status="ERROR",
                 model=model,
+                context_tokens=context_tokens,
                 duration_seconds=round(elapsed, 3),
                 error=detail[:500],
                 upgraded_to_deep=upgraded_to_deep,
@@ -1030,6 +1087,7 @@ class AgyRunner:
             response=fallback_text.strip(),
             status="SUCCESS" if fallback_text.strip() else "ERROR",
             model=model,
+            context_tokens=context_tokens,
             num_turns=1 if fallback_text.strip() else 0,
             duration_seconds=round(elapsed, 3),
             error=None if fallback_text.strip() else "agy CLI produced no result event",
@@ -1048,16 +1106,13 @@ class AgyRunner:
         timeout_seconds: int | None = None,
         on_event: Callable[[AgyStreamEvent], Awaitable[None]] | None = None,
     ) -> AgyTurnResult:
-        """Execute a single Assistant turn with per-chat lock & global RAM semaphore."""
+        """Execute a single Assistant turn with per-chat lock & lane-isolated concurrency."""
         session_key = normalize_session_key(chat_id)
         self._ensure_db()
-        should_auto_compact = False
 
         if stateless:
-            async with self._global_semaphore:
-                prev_session_key = self.active_session_key
-                self.active_session_key = session_key
-                try:
+            async with self._background_semaphore:
+                with self._track_active_session(session_key, interactive=False):
                     selected_model = (
                         resolve_model_name(model_override, self.settings.agy_routine_model)
                         if model_override
@@ -1077,8 +1132,6 @@ class AgyRunner:
                         timeout_seconds=timeout_seconds,
                         on_event=on_event,
                     )
-                finally:
-                    self.active_session_key = prev_session_key
 
         chat_lock = self._get_chat_lock(session_key)
         async with chat_lock:
@@ -1092,10 +1145,8 @@ class AgyRunner:
             else:
                 selected_model = session.active_model or self.settings.agy_chat_model
 
-            async with self._global_semaphore:
-                prev_active = self.active_session_key
-                self.active_session_key = session_key
-                try:
+            async with self._interactive_semaphore:
+                with self._track_active_session(session_key, interactive=True):
                     result = await self._run_cli_turn(
                         session_key=session_key,
                         prompt=prompt,
@@ -1106,33 +1157,16 @@ class AgyRunner:
                         timeout_seconds=timeout_seconds,
                         on_event=on_event,
                     )
-                finally:
-                    self.active_session_key = prev_active
 
             if result.conversation_id:
                 session.conversation_id = result.conversation_id
             if result.status == "SUCCESS":
-                session.last_input_tokens = result.input_tokens
+                session.last_input_tokens = (
+                    result.context_tokens if result.context_tokens > 0 else result.input_tokens
+                )
                 session.turn_count += 1
             session.updated_at = _utc_now_iso()
             self._save_session(session_key, session)
-
-            threshold = int(self.settings.agy_compact_token_threshold or 0)
-            if (
-                result.status == "SUCCESS"
-                and session.conversation_id
-                and threshold > 0
-                and result.input_tokens >= threshold
-            ):
-                should_auto_compact = True
-
-        # Trigger auto-compaction outside the lock so `compact_session` cannot deadlock
-        # and test spies/mocks on `compact_session` observe the call cleanly.
-        if should_auto_compact:
-            try:
-                await self.compact_session(chat_id)
-            except Exception as exc:
-                logger.warning("Auto-compaction failed for chat %s: %s", chat_id, exc)
 
         return result
 
@@ -1144,6 +1178,10 @@ class AgyRunner:
         """Compact the active conversation for `chat_id` via headless `/compact`."""
         session_key = normalize_session_key(chat_id)
         self._ensure_db()
+        compact_model = resolve_model_name(
+            (self.settings.agy_compact_model or "").strip() or None,
+            "gemini-4-hydrogen-medium",
+        )
         chat_lock = self._get_chat_lock(session_key)
         async with chat_lock:
             session = self.get_session(session_key)
@@ -1152,30 +1190,29 @@ class AgyRunner:
                     conversation_id=None,
                     response="当前尚无活跃对话，无需压缩。",
                     status="NOOP",
-                    model=self.settings.agy_routine_model,
+                    model=compact_model,
                 )
 
             compact_text = (
                 f"/compact {instructions.strip()}" if instructions.strip() else "/compact"
             )
-            async with self._global_semaphore:
-                result = await self._run_cli_turn(
-                    session_key=session_key,
-                    prompt=compact_text,
-                    model=self.settings.agy_routine_model,
-                    conversation_id=session.conversation_id,
-                    disable_slash_commands=False,
-                    upgraded_to_deep=False,
-                    compact_prompt=compact_text,
-                )
+            async with self._background_semaphore:
+                with self._track_active_session(session_key, interactive=False):
+                    result = await self._run_cli_turn(
+                        session_key=session_key,
+                        prompt=compact_text,
+                        model=compact_model,
+                        conversation_id=session.conversation_id,
+                        disable_slash_commands=False,
+                        upgraded_to_deep=False,
+                        compact_prompt=compact_text,
+                    )
 
             if result.conversation_id:
                 session.conversation_id = result.conversation_id
             if result.status == "SUCCESS":
-                # Reset tracked token count to compacted usage (or 0 if omitted) to prevent loops.
-                session.last_input_tokens = min(
-                    result.input_tokens,
-                    max(0, int(self.settings.agy_compact_token_threshold) - 1),
+                session.last_input_tokens = (
+                    result.context_tokens if result.context_tokens > 0 else result.input_tokens
                 )
             session.updated_at = _utc_now_iso()
             self._save_session(session_key, session)

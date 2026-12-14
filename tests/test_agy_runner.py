@@ -340,12 +340,15 @@ async def test_agy_runner_per_chat_serialization_lock(tmp_path: Path) -> None:
     assert timeline == ["start:first", "end:first", "start:second", "end:second"]
 
 
-async def test_agy_runner_auto_compaction_triggers_at_threshold(tmp_path: Path) -> None:
+async def test_agy_runner_delegates_auto_compact_tracks_context_tokens_and_lightweight_manual_compact(
+    tmp_path: Path,
+) -> None:
     settings = Settings(
         data_dir=tmp_path / "data",
         agy_user="",
         agy_chat_model="gemini-4-neon-medium",
         agy_routine_model="gemini-4-hydrogen-xhigh",
+        agy_compact_model="gemini-4-hydrogen-medium",
         agy_compact_token_threshold=80000,
     )
     recorded_calls: list[dict[str, Any]] = []
@@ -364,18 +367,53 @@ async def test_agy_runner_auto_compaction_triggers_at_threshold(tmp_path: Path) 
         if prompt.startswith("/compact"):
             yield json.dumps(
                 {
+                    "event": "step_update",
+                    "step_update": {
+                        "conversation_id": conversation_id,
+                        "step_type": "agent_response",
+                        "state": "DONE",
+                        "usage": {"input_tokens": 1800, "cache_read_tokens": 10200},
+                    },
+                }
+            )
+            yield json.dumps(
+                {
                     "event": "result",
                     "result": {
                         "conversation_id": conversation_id,
                         "status": "SUCCESS",
-                        "response": "已压缩上下文至 12,000 tokens。",
-                        "usage": {"input_tokens": 12000},
+                        "response": "已压缩上下文。",
+                        "usage": {"input_tokens": 92000},
                     },
                 }
             )
             return
 
         yield json.dumps({"event": "init", "conversation_id": "conv-heavy"})
+        yield json.dumps(
+            {
+                "event": "step_update",
+                "step_update": {
+                    "conversation_id": "conv-heavy",
+                    "step_type": "agent_response",
+                    "state": "DONE",
+                    "text_delta": "这是一轮很长的回答。",
+                    "usage": {"input_tokens": 3500, "cache_read_tokens": 24000},
+                },
+            }
+        )
+        # Trailing checkpoint step must NOT overwrite the real context window size.
+        yield json.dumps(
+            {
+                "event": "step_update",
+                "step_update": {
+                    "conversation_id": "conv-heavy",
+                    "step_type": "checkpoint",
+                    "state": "DONE",
+                    "usage": {"input_tokens": 120, "cache_read_tokens": 0},
+                },
+            }
+        )
         yield json.dumps(
             {
                 "event": "result",
@@ -391,24 +429,119 @@ async def test_agy_runner_auto_compaction_triggers_at_threshold(tmp_path: Path) 
     runner = AgyRunner(settings, stream_runner=mock_runner)
     runner.init_db()
 
+    # Cumulative result.input_tokens >= 80000 must NOT trigger external auto-compact.
     result = await runner.run_turn(777001, "继续展开聊")
     assert result.status == "SUCCESS"
     assert result.input_tokens == 85000
+    assert result.context_tokens == 27500
+    assert len(recorded_calls) == 1
 
-    # Verify auto-compaction fired immediately as call #2
+    # Session tracks real context window size (input_tokens + cache_read_tokens), not cumulative tokens.
+    sess = runner.get_session(777001)
+    assert sess.conversation_id == "conv-heavy"
+    assert sess.last_input_tokens == 27500
+
+    # Manual /compact uses lightweight compact model and stores post-compaction context tokens directly.
+    compact_res = await runner.compact_session(777001)
+    assert compact_res.status == "SUCCESS"
     assert len(recorded_calls) == 2
     compact_call = recorded_calls[1]
-    assert compact_call["model"] == "gemini-4-hydrogen-xhigh"
+    assert compact_call["model"] == "gemini-4-hydrogen-medium"
     assert compact_call["conversation_id"] == "conv-heavy"
     assert compact_call["prompt"].startswith("/compact")
     assert "-r" in compact_call["cmd"]
     assert "conv-heavy" in compact_call["cmd"]
     assert "--disable-slash-commands" not in compact_call["cmd"]
+    assert runner.get_session(777001).last_input_tokens == 12000
 
-    # Session token count dropped below threshold after compaction
-    sess = runner.get_session(777001)
-    assert sess.conversation_id == "conv-heavy"
-    assert sess.last_input_tokens < 80000
+
+def test_auto_compact_override_env_passthrough_and_runuser_propagation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.agy_runner import wrap_command_for_agy_user
+
+    settings_empty = Settings(agy_user="assistant", agy_cli_auto_compact_override="")
+    env_empty = build_sanitized_env(settings_empty, base_env={"PATH": "/usr/bin"})
+    assert "AGY_CLI_AUTO_COMPACT_OVERRIDE" not in env_empty
+
+    settings_set = Settings(agy_user="assistant", agy_cli_auto_compact_override="75%")
+    env_set = build_sanitized_env(settings_set, base_env={"PATH": "/usr/bin"})
+    assert env_set["AGY_CLI_AUTO_COMPACT_OVERRIDE"] == "75%"
+
+    monkeypatch.setattr("app.agy_runner.should_run_as_agy_user", lambda _s: True)
+    wrapped = wrap_command_for_agy_user(["agy", "--version"], settings_set, env_set)
+    assert "AGY_CLI_AUTO_COMPACT_OVERRIDE=75%" in wrapped
+
+
+async def test_agy_runner_interactive_and_background_lane_isolation(tmp_path: Path) -> None:
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        agy_user="",
+        agy_interactive_concurrency=2,
+        agy_background_concurrency=1,
+    )
+    bg_started = asyncio.Event()
+    bg_release = asyncio.Event()
+    int1_started = asyncio.Event()
+    int2_started = asyncio.Event()
+    int_release = asyncio.Event()
+
+    async def lane_runner(*, session_key: str, prompt: str, conversation_id: str | None, **_: Any):
+        if prompt == "bg-job":
+            bg_started.set()
+            await bg_release.wait()
+        elif prompt == "int-1":
+            int1_started.set()
+            await int_release.wait()
+        elif prompt == "int-2":
+            int2_started.set()
+            await int_release.wait()
+        yield json.dumps(
+            {
+                "event": "result",
+                "result": {
+                    "conversation_id": conversation_id or f"conv-{session_key}",
+                    "status": "SUCCESS",
+                    "response": prompt,
+                    "usage": {"input_tokens": 50},
+                },
+            }
+        )
+
+    runner = AgyRunner(settings, stream_runner=lane_runner)
+    runner.init_db()
+
+    # 1. Background job holding _background_semaphore does NOT block interactive turns.
+    bg_task = asyncio.create_task(runner.run_turn("telegram:1", "bg-job", stateless=True))
+    await asyncio.wait_for(bg_started.wait(), timeout=2.0)
+    assert runner.active_session_key == "telegram:1"
+
+    # 2. Two distinct interactive sessions run concurrently up to agy_interactive_concurrency=2,
+    #    and active_session_key prioritizes interactive turns over background jobs.
+    t1 = asyncio.create_task(runner.run_turn("qq:c2c:user1", "int-1"))
+    await asyncio.wait_for(int1_started.wait(), timeout=2.0)
+    assert runner.active_session_key == "qq:c2c:user1"
+
+    t2 = asyncio.create_task(runner.run_turn("telegram:2", "int-2"))
+    await asyncio.wait_for(int2_started.wait(), timeout=2.0)
+    assert runner.active_session_key in {"qq:c2c:user1", "telegram:2"}
+
+    # Finish interactive turns while background job is still running: active_session_key falls back cleanly.
+    int_release.set()
+    r1, r2 = await asyncio.gather(t1, t2)
+    assert r1.status == "SUCCESS"
+    assert r2.status == "SUCCESS"
+    assert runner.active_session_key == "telegram:1"
+
+    bg_release.set()
+    r_bg = await bg_task
+    assert r_bg.status == "SUCCESS"
+    assert runner.active_session_key is None
+
+    # 3. External holder of _background_semaphore (e.g., AgyEnricher) does NOT block interactive run_turn.
+    async with runner._background_semaphore:
+        r_fast = await asyncio.wait_for(runner.run_turn("qq:c2c:user1", "fast-chat"), timeout=2.0)
+        assert r_fast.status == "SUCCESS"
 
 
 async def test_agy_runner_real_subprocess_env_sanitization_and_stop_cancellation(
