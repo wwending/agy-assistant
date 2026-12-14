@@ -10,12 +10,14 @@ import re
 import subprocess
 import sys
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+import anyio
 import httpx
 
 from app.backends import (
@@ -61,7 +63,16 @@ STREAM_EDIT_MIN_CHAR_DELTA = 60
 DEFAULT_MEDIA_DOWNLOAD_CONCURRENCY = 4
 DEFAULT_MEDIA_DOWNLOAD_MAX_ATTEMPTS = 3
 DEFAULT_MEDIA_RETRY_MAX_DELAY = 10.0
+DEFAULT_SEND_MESSAGE_MAX_ATTEMPTS = 3
 DEFAULT_POLL_RESET_THRESHOLD = 3
+
+_RETRYABLE_TRANSPORT_EXCEPTIONS: tuple[type[BaseException], ...] = (
+    httpx.TransportError,
+    httpx.TimeoutException,
+    anyio.ClosedResourceError,
+    anyio.BrokenResourceError,
+    anyio.EndOfStream,
+)
 
 SHANGHAI_TZ = timezone(timedelta(hours=8))
 
@@ -510,10 +521,15 @@ class TelegramBot:
         self.briefing_service = briefing_service
         self._external_client = client
         self._client: httpx.AsyncClient | None = client
+        self._poll_client: httpx.AsyncClient | None = client
         self._client_reset_lock = asyncio.Lock()
+        self._client_inflight: dict[int, int] = {}
+        self._retired_clients: dict[int, httpx.AsyncClient] = {}
         self._media_download_semaphore = asyncio.Semaphore(DEFAULT_MEDIA_DOWNLOAD_CONCURRENCY)
         self._media_download_max_attempts = DEFAULT_MEDIA_DOWNLOAD_MAX_ATTEMPTS
         self._media_retry_sleep: Callable[[float], Awaitable[None]] = asyncio.sleep
+        self._send_message_max_attempts = DEFAULT_SEND_MESSAGE_MAX_ATTEMPTS
+        self._send_retry_sleep: Callable[[float], Awaitable[None]] = asyncio.sleep
         self._poll_reset_threshold = DEFAULT_POLL_RESET_THRESHOLD
         self._poll_task: asyncio.Task[None] | None = None
         self._inflight_tasks: set[asyncio.Task[None]] = set()
@@ -569,33 +585,92 @@ class TelegramBot:
         detail = self._redact_token(str(exc)).strip()
         return f"{type(exc).__name__}: {detail}" if detail else type(exc).__name__
 
+    def _format_media_error(self, exc: BaseException) -> str:
+        if type(exc) is RuntimeError:
+            detail = self._redact_token(str(exc)).strip()
+            if detail:
+                return detail
+        return self._format_exception(exc)
+
+    def _create_http_client(self) -> httpx.AsyncClient:
+        proxy = (self.settings.http_proxy or "").strip() or None
+        return httpx.AsyncClient(
+            proxy=proxy,
+            timeout=httpx.Timeout(45.0, connect=15.0),
+        )
+
     def _get_client(self) -> httpx.AsyncClient:
         if self._client is None:
-            proxy = (self.settings.http_proxy or "").strip() or None
-            self._client = httpx.AsyncClient(
-                proxy=proxy,
-                timeout=httpx.Timeout(45.0, connect=15.0),
-            )
+            self._client = self._create_http_client()
         return self._client
 
-    async def _reset_client(self, *, failed_client: httpx.AsyncClient | None = None) -> bool:
-        """Close and clear an internally managed `httpx.AsyncClient` so the next call rebuilds it."""
-        if self._external_client is not None:
-            return False
-        async with self._client_reset_lock:
-            current = self._client
-            if current is None:
-                return False
-            if failed_client is not None and current is not failed_client:
-                return False
-            self._client = None
+    def _get_poll_client(self) -> httpx.AsyncClient:
+        if self._poll_client is None:
+            self._poll_client = self._create_http_client()
+        return self._poll_client
+
+    async def _close_client_safely(self, client: httpx.AsyncClient) -> None:
+        if client is self._external_client:
+            return
         try:
-            await current.aclose()
+            await client.aclose()
         except Exception as exc:
             logger.debug(
                 "Ignoring error closing stale Telegram HTTP client: %s", type(exc).__name__
             )
-        logger.info("Rebuilt Telegram HTTP client after transport/pool error")
+
+    @asynccontextmanager
+    async def _borrow_client(self, *, poll: bool = False) -> AsyncIterator[httpx.AsyncClient]:
+        client = self._get_poll_client() if poll else self._get_client()
+        managed = self._external_client is None and client is not self._external_client
+        cid = id(client)
+        if managed:
+            self._client_inflight[cid] = self._client_inflight.get(cid, 0) + 1
+        try:
+            yield client
+        finally:
+            retired: httpx.AsyncClient | None = None
+            if managed:
+                remaining = self._client_inflight.get(cid, 0) - 1
+                if remaining > 0:
+                    self._client_inflight[cid] = remaining
+                else:
+                    self._client_inflight.pop(cid, None)
+                    retired = self._retired_clients.pop(cid, None)
+            if retired is not None:
+                await self._close_client_safely(retired)
+
+    async def _reset_client(
+        self, *, failed_client: httpx.AsyncClient | None = None, poll: bool = False
+    ) -> bool:
+        """Detach an internally managed `httpx.AsyncClient` and close it only once idle."""
+        if self._external_client is not None:
+            return False
+        close_now: httpx.AsyncClient | None = None
+        async with self._client_reset_lock:
+            current = self._poll_client if poll else self._client
+            if current is None:
+                return False
+            if failed_client is not None and current is not failed_client:
+                return False
+            if poll:
+                self._poll_client = None
+            else:
+                self._client = None
+            cid = id(current)
+            if self._client_inflight.get(cid, 0) > 0:
+                self._retired_clients[cid] = current
+            else:
+                close_now = current
+        kind = "polling" if poll else "API"
+        if close_now is not None:
+            await self._close_client_safely(close_now)
+            logger.info("Rebuilt Telegram %s HTTP client after transport/pool error", kind)
+        else:
+            logger.info(
+                "Detached busy Telegram %s HTTP client after transport/pool error; closing once idle",
+                kind,
+            )
         return True
 
     async def _api_call_raw(
@@ -603,9 +678,11 @@ class TelegramBot:
     ) -> tuple[Any | None, str | None, bool, float | None]:
         if not self.is_configured and self._external_client is None:
             return None, "bot not configured", False, None
-        client = self._get_client()
+        failed_client: httpx.AsyncClient | None = None
         try:
-            resp = await client.post(self._api_url(method), json=payload)
+            async with self._borrow_client() as client:
+                failed_client = client
+                resp = await client.post(self._api_url(method), json=payload)
             try:
                 data = resp.json()
             except Exception:
@@ -641,17 +718,49 @@ class TelegramBot:
                 logger.warning("Telegram API %s returned %s", method, desc)
                 return None, desc, False, None
             return None, f"Unexpected Telegram response for {method}", False, None
+        except _RETRYABLE_TRANSPORT_EXCEPTIONS as exc:
+            formatted = self._format_exception(exc)
+            logger.warning("Telegram API %s failed: %s", method, formatted)
+            if failed_client is not None:
+                await self._reset_client(failed_client=failed_client)
+            return None, formatted, True, None
         except httpx.HTTPError as exc:
             formatted = self._format_exception(exc)
             logger.warning("Telegram API %s failed: %s", method, formatted)
-            retryable = isinstance(exc, (httpx.TransportError, httpx.TimeoutException))
-            if retryable:
-                await self._reset_client(failed_client=client)
-            return None, formatted, retryable, None
+            return None, formatted, False, None
         except Exception as exc:
             formatted = self._format_exception(exc)
             logger.warning("Telegram API %s failed: %s", method, formatted)
             return None, formatted, False, None
+
+    async def _api_call_with_retry(
+        self,
+        method: str,
+        payload: dict[str, Any],
+        *,
+        max_attempts: int,
+        sleep_fn: Callable[[float], Awaitable[None]],
+    ) -> tuple[Any | None, str | None, bool]:
+        if (
+            "_api_call_detail" in self.__dict__
+            or type(self)._api_call_detail is not TelegramBot._api_call_detail
+        ):
+            result, error = await self._api_call_detail(method, payload)
+            return result, error, False
+        attempts = max(1, int(max_attempts))
+        last_error: str | None = None
+        last_retryable = False
+        for attempt in range(1, attempts + 1):
+            result, error, retryable, retry_after = await self._api_call_raw(method, payload)
+            if result is not None:
+                return result, None, False
+            last_error = error
+            last_retryable = retryable
+            if retryable and attempt < attempts:
+                await sleep_fn(_media_retry_delay(attempt, retry_after))
+                continue
+            return None, error, retryable
+        return None, last_error, last_retryable
 
     async def _api_call_detail(
         self, method: str, payload: dict[str, Any]
@@ -691,8 +800,19 @@ class TelegramBot:
         if reply_markup is not None:
             payload["reply_markup"] = reply_markup
 
-        result, error = await self._api_call_detail("sendMessage", payload)
-        if result is None and parse_mode == "HTML" and error and "bot not configured" not in error:
+        result, error, retryable = await self._api_call_with_retry(
+            "sendMessage",
+            payload,
+            max_attempts=self._send_message_max_attempts,
+            sleep_fn=self._send_retry_sleep,
+        )
+        if (
+            result is None
+            and not retryable
+            and parse_mode == "HTML"
+            and error
+            and "bot not configured" not in error
+        ):
             # Automatic fallback to plain text when Telegram rejects HTML markup.
             plain_payload = dict(payload)
             plain_payload.pop("parse_mode", None)
@@ -700,7 +820,12 @@ class TelegramBot:
                 fallback_plain_text if fallback_plain_text is not None else _strip_html_tags(text)
             )
             plain_payload["text"] = _truncate_text(plain_text, TELEGRAM_MAX_MESSAGE_LEN)
-            result, _ = await self._api_call_detail("sendMessage", plain_payload)
+            result, _, _ = await self._api_call_with_retry(
+                "sendMessage",
+                plain_payload,
+                max_attempts=self._send_message_max_attempts,
+                sleep_fn=self._send_retry_sleep,
+            )
 
         if isinstance(result, dict):
             msg_id = result.get("message_id")
@@ -804,9 +929,17 @@ class TelegramBot:
         if self._inflight_tasks:
             await asyncio.gather(*self._inflight_tasks, return_exceptions=True)
             self._inflight_tasks.clear()
-        if self._client is not None and self._external_client is None:
-            await self._client.aclose()
+        if self._external_client is None:
+            clients_to_close: dict[int, httpx.AsyncClient] = {}
+            for candidate in (self._client, self._poll_client, *self._retired_clients.values()):
+                if candidate is not None:
+                    clients_to_close[id(candidate)] = candidate
             self._client = None
+            self._poll_client = None
+            self._retired_clients.clear()
+            self._client_inflight.clear()
+            for client in clients_to_close.values():
+                await self._close_client_safely(client)
 
     def _spawn_update_task(self, update: dict[str, Any]) -> None:
         update_id = update.get("update_id")
@@ -835,12 +968,13 @@ class TelegramBot:
                 }
                 if self._offset is not None:
                     payload["offset"] = self._offset
-                client = self._get_client()
-                resp = await client.post(
-                    self._api_url("getUpdates"),
-                    json=payload,
-                    timeout=httpx.Timeout(35.0, connect=15.0),
-                )
+                async with self._borrow_client(poll=True) as poll_client:
+                    client = poll_client
+                    resp = await poll_client.post(
+                        self._api_url("getUpdates"),
+                        json=payload,
+                        timeout=httpx.Timeout(35.0, connect=15.0),
+                    )
                 resp.raise_for_status()
                 data = resp.json()
                 if not data.get("ok"):
@@ -862,13 +996,15 @@ class TelegramBot:
                 raise
             except Exception as exc:
                 logger.warning("Telegram polling error: %s", self._format_exception(exc))
-                if isinstance(exc, httpx.PoolTimeout):
-                    await self._reset_client(failed_client=client)
+                if isinstance(
+                    exc, (httpx.PoolTimeout, anyio.ClosedResourceError, anyio.BrokenResourceError)
+                ):
+                    await self._reset_client(failed_client=client, poll=True)
                     consecutive_transport_errors = 0
-                elif isinstance(exc, (httpx.TransportError, httpx.TimeoutException)):
+                elif isinstance(exc, _RETRYABLE_TRANSPORT_EXCEPTIONS):
                     consecutive_transport_errors += 1
                     if consecutive_transport_errors >= self._poll_reset_threshold:
-                        await self._reset_client(failed_client=client)
+                        await self._reset_client(failed_client=client, poll=True)
                         consecutive_transport_errors = 0
                 else:
                     consecutive_transport_errors = 0
@@ -1077,18 +1213,21 @@ class TelegramBot:
 
             content = b""
             for attempt in range(1, max_attempts + 1):
-                client = self._get_client()
+                failed_client: httpx.AsyncClient | None = None
                 try:
-                    resp = await client.get(self._file_download_url(remote_path))
-                except (httpx.TransportError, httpx.TimeoutException) as exc:
-                    await self._reset_client(failed_client=client)
+                    async with self._borrow_client() as client:
+                        failed_client = client
+                        resp = await client.get(self._file_download_url(remote_path))
+                except _RETRYABLE_TRANSPORT_EXCEPTIONS as exc:
+                    if failed_client is not None:
+                        await self._reset_client(failed_client=failed_client)
                     if attempt < max_attempts:
                         await self._media_retry_sleep(_media_retry_delay(attempt, None))
                         continue
                     raise RuntimeError(
                         f"Telegram file download failed: {self._format_exception(exc)}"
                     ) from None
-                except httpx.HTTPError as exc:
+                except Exception as exc:
                     raise RuntimeError(
                         f"Telegram file download failed: {self._format_exception(exc)}"
                     ) from None
@@ -1222,7 +1361,7 @@ class TelegramBot:
                 if isinstance(outcome, BaseException):
                     if isinstance(outcome, asyncio.CancelledError):
                         raise outcome
-                    safe_reason = self._redact_token(str(outcome))
+                    safe_reason = self._format_media_error(outcome)
                     logger.warning(
                         "Failed to download Telegram media for msg %s: %s",
                         item.user_msg_id,
@@ -1427,7 +1566,7 @@ class TelegramBot:
             )
         except Exception as exc:
             logger.exception("Unhandled error during assistant turn for chat %s", chat_id)
-            err_msg = f"⚠️ {safe_name} 这次遇到一点状况：<code>{html.escape(str(exc))}</code>"
+            err_msg = f"⚠️ {safe_name} 这次遇到一点状况：<code>{html.escape(self._format_exception(exc))}</code>"
             if draft_msg_id is not None:
                 await self.edit_message_text(chat_id, draft_msg_id, err_msg)
             else:
