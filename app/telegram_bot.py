@@ -11,6 +11,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -30,6 +31,7 @@ from app.channels.base import (
     make_session_key,
     split_message_chunks,
 )
+from app.channels.coalescer import InboundCoalescer
 from app.channels.registry import ChannelRegistry
 from app.channels.router import AssistantRouter, parse_command
 from app.channels.telegram import TelegramChannel
@@ -470,6 +472,15 @@ def _format_shanghai_time(iso_str: str | None) -> str:
         return iso_str
 
 
+@dataclass
+class _TelegramTurnItem:
+    chat_id: int
+    user_msg_id: int
+    text: str
+    message: dict[str, Any]
+    force_deep: bool = False
+
+
 class TelegramBot:
     """Unified Telegram Bot adapter for the Knowledge Base and AGY Personal Assistant."""
 
@@ -513,6 +524,14 @@ class TelegramBot:
         self._article_chat_ids: dict[str, int] = {}
         self._stream_edit_interval = STREAM_EDIT_MIN_INTERVAL
         self._typing_interval = 4.0
+        self._coalescer = InboundCoalescer[_TelegramTurnItem, None](
+            handler=self._handle_assistant_turn_batch,
+            cancelled_result=lambda: None,
+            text_debounce_ms=settings.message_coalesce_text_ms,
+            media_debounce_ms=settings.message_coalesce_media_ms,
+            max_wait_ms=settings.message_coalesce_max_wait_ms,
+            max_batch_size=settings.message_coalesce_max_batch_size,
+        )
 
     @property
     def is_configured(self) -> bool:
@@ -772,6 +791,7 @@ class TelegramBot:
 
     async def stop(self) -> None:
         self._stopping = True
+        await self._coalescer.shutdown()
         if self._poll_task is not None:
             self._poll_task.cancel()
             try:
@@ -944,7 +964,7 @@ class TelegramBot:
                 )
             return
 
-        await self._handle_assistant_turn(
+        await self._submit_assistant_turn(
             chat_id=chat_id,
             user_msg_id=msg_id,
             text=text,
@@ -1118,6 +1138,152 @@ class TelegramBot:
 
         return target_path
 
+    async def _submit_assistant_turn(
+        self,
+        *,
+        chat_id: int,
+        user_msg_id: int,
+        text: str,
+        message: dict[str, Any],
+        force_deep: bool = False,
+    ) -> None:
+        assert self.agy_runner is not None
+        if not is_backend_enabled(self.agy_runner):
+            if force_deep:
+                await self._handle_assistant_turn(
+                    chat_id=chat_id,
+                    user_msg_id=user_msg_id,
+                    text=text,
+                    message=message,
+                    force_deep=True,
+                )
+            else:
+                await self._handle_assistant_turn(
+                    chat_id=chat_id,
+                    user_msg_id=user_msg_id,
+                    text=text,
+                    message=message,
+                )
+            return
+
+        session_key = make_session_key("telegram", chat_id)
+        item = _TelegramTurnItem(
+            chat_id=chat_id,
+            user_msg_id=user_msg_id,
+            text=text,
+            message=message,
+            force_deep=force_deep,
+        )
+        is_media = self._has_media(message) or bool(message.get("media_group_id"))
+        await self._coalescer.submit(session_key, item, is_media=is_media)
+
+    async def _handle_assistant_turn_batch(
+        self, session_key: str, items: list[_TelegramTurnItem]
+    ) -> None:
+        assert self.agy_runner is not None
+        anchor = items[-1]
+        chat_id = anchor.chat_id
+        user_msg_id = anchor.user_msg_id
+        force_deep = any(item.force_deep for item in items)
+
+        prefixes: list[str] = []
+        seen_replied_articles: set[str] = set()
+
+        # 1. Reply-to-Article card context injection (deduplicated across the batch).
+        for item in items:
+            reply_msg = item.message.get("reply_to_message")
+            if isinstance(reply_msg, dict) and isinstance(reply_msg.get("message_id"), int):
+                replied_article_id = self.storage.get_article_id_by_telegram_message(
+                    reply_msg["message_id"]
+                )
+                if replied_article_id and replied_article_id not in seen_replied_articles:
+                    seen_replied_articles.add(replied_article_id)
+                    article = self.storage.get_article(replied_article_id)
+                    if article is not None:
+                        prefixes.append(
+                            f"[上下文提示：用户正在回复知识库文章《{article.title}》"
+                            f"(article_id: {article.id}, 公众号: {article.official_account})；"
+                            "如需要原文请调用 wechat-kb.get_article，如需记录批注可调用 wechat-kb.add_annotation]\n\n"
+                        )
+
+        # 2. Concurrent Photo / Document downloads across all media items in the batch.
+        media_items = [item for item in items if self._has_media(item.message)]
+        saved_paths: list[Path] = []
+        failed_errors: list[tuple[int, str]] = []
+        if media_items:
+            outcomes = await asyncio.gather(
+                *(
+                    self._download_telegram_media(item.message, item.user_msg_id)
+                    for item in media_items
+                ),
+                return_exceptions=True,
+            )
+            for item, outcome in zip(media_items, outcomes, strict=True):
+                if isinstance(outcome, BaseException):
+                    if isinstance(outcome, asyncio.CancelledError):
+                        raise outcome
+                    safe_reason = self._redact_token(str(outcome))
+                    logger.warning(
+                        "Failed to download Telegram media for msg %s: %s",
+                        item.user_msg_id,
+                        safe_reason,
+                    )
+                    failed_errors.append((item.user_msg_id, safe_reason))
+                elif outcome is not None:
+                    saved_paths.append(outcome)
+
+        text_parts = [sanitize_assistant_prompt(item.text) for item in items if item.text.strip()]
+        body = "\n\n".join(text_parts)
+
+        if media_items and not saved_paths and not body:
+            if len(failed_errors) == 1:
+                err_html = f"❌ 文件/图片下载失败：<code>{html.escape(failed_errors[0][1])}</code>"
+            elif failed_errors:
+                lines = ["❌ 文件/图片下载失败："]
+                for msg_id, reason in failed_errors:
+                    lines.append(f"• 消息 {msg_id}：<code>{html.escape(reason)}</code>")
+                err_html = "\n".join(lines)
+            else:
+                err_html = "❌ 未能读取有效的文件或图片。"
+            await self.send_message(chat_id, err_html, reply_to_message_id=user_msg_id)
+            return
+
+        if len(saved_paths) == 1 and not failed_errors:
+            prefixes.append(
+                f"[用户发送了文件/图片，已保存到工作区路径：{saved_paths[0]}，"
+                "请用 read_file 查看并结合用户附言回答]\n\n"
+            )
+        elif saved_paths or failed_errors:
+            attachment_lines = [f"- {path}" for path in saved_paths]
+            for msg_id, reason in failed_errors:
+                attachment_lines.append(f"- 消息 {msg_id} 的附件（下载失败：{reason}）")
+            if saved_paths:
+                header = (
+                    f"[用户发送了 {len(saved_paths)} 个文件/图片，已保存到以下工作区路径，"
+                    "请用 read_file 查看并结合用户附言回答："
+                )
+                prefixes.append(f"{header}\n" + "\n".join(attachment_lines) + "]\n\n")
+            else:
+                prefixes.append(
+                    "[用户发送的附件下载失败：\n" + "\n".join(attachment_lines) + "]\n\n"
+                )
+
+        # 3. Slash-command sanitization so forwarded text can never invoke internal `agy` commands.
+        if not body:
+            body = (
+                "请查看上述文件并结合上下文回答。"
+                if saved_paths
+                else "用户发送了附件，但未能下载到本地工作区。"
+            )
+        full_prompt = sanitize_assistant_prompt("".join(prefixes) + body)
+
+        await self._execute_assistant_turn(
+            chat_id=chat_id,
+            user_msg_id=user_msg_id,
+            full_prompt=full_prompt,
+            force_deep=force_deep,
+        )
+
     async def _handle_assistant_turn(
         self,
         *,
@@ -1140,47 +1306,28 @@ class TelegramBot:
             )
             return
 
-        prefixes: list[str] = []
-
-        # 1. Reply-to-Article card context injection.
-        reply_msg = message.get("reply_to_message")
-        if isinstance(reply_msg, dict) and isinstance(reply_msg.get("message_id"), int):
-            replied_article_id = self.storage.get_article_id_by_telegram_message(
-                reply_msg["message_id"]
-            )
-            if replied_article_id:
-                article = self.storage.get_article(replied_article_id)
-                if article is not None:
-                    prefixes.append(
-                        f"[上下文提示：用户正在回复知识库文章《{article.title}》"
-                        f"(article_id: {article.id}, 公众号: {article.official_account})；"
-                        "如需要原文请调用 wechat-kb.get_article，如需记录批注可调用 wechat-kb.add_annotation]\n\n"
-                    )
-
-        # 2. Photo / Document upload -> download into workspace inbox/.
-        if self._has_media(message):
-            try:
-                saved_path = await self._download_telegram_media(message, user_msg_id)
-            except Exception as exc:
-                safe_reason = self._redact_token(str(exc))
-                logger.warning(
-                    "Failed to download Telegram media for msg %s: %s", user_msg_id, safe_reason
+        await self._handle_assistant_turn_batch(
+            make_session_key("telegram", chat_id),
+            [
+                _TelegramTurnItem(
+                    chat_id=chat_id,
+                    user_msg_id=user_msg_id,
+                    text=text,
+                    message=message,
+                    force_deep=force_deep,
                 )
-                await self.send_message(
-                    chat_id,
-                    f"❌ 文件/图片下载失败：<code>{html.escape(safe_reason)}</code>",
-                    reply_to_message_id=user_msg_id,
-                )
-                return
-            if saved_path is not None:
-                prefixes.append(
-                    f"[用户发送了文件/图片，已保存到工作区路径：{saved_path}，"
-                    "请用 read_file 查看并结合用户附言回答]\n\n"
-                )
+            ],
+        )
 
-        # 3. Slash-command sanitization so forwarded text can never invoke internal `agy` commands.
-        body = sanitize_assistant_prompt(text) if text else "请查看上述文件并结合上下文回答。"
-        full_prompt = sanitize_assistant_prompt("".join(prefixes) + body)
+    async def _execute_assistant_turn(
+        self,
+        *,
+        chat_id: int,
+        user_msg_id: int,
+        full_prompt: str,
+        force_deep: bool = False,
+    ) -> None:
+        assert self.agy_runner is not None
 
         # 4. Mobile streaming UX: immediate typing indicator + 4s heartbeat + draft message + throttled edits.
         await self.send_chat_action(chat_id, "typing")
@@ -1583,6 +1730,7 @@ class TelegramBot:
                     fallback_plain_text=DISABLED_CHAT_MESSAGE,
                 )
                 return
+            self._coalescer.clear_pending(make_session_key("telegram", chat_id))
             self.agy_runner.reset_session(chat_id)
             await self.send_message(
                 chat_id,
@@ -1718,7 +1866,7 @@ class TelegramBot:
                     reply_to_message_id=user_msg_id,
                 )
                 return
-            await self._handle_assistant_turn(
+            await self._submit_assistant_turn(
                 chat_id=chat_id,
                 user_msg_id=user_msg_id,
                 text=arg,
@@ -1743,11 +1891,18 @@ class TelegramBot:
                     fallback_plain_text=DISABLED_CHAT_MESSAGE,
                 )
                 return
+            cleared = self._coalescer.clear_pending(make_session_key("telegram", chat_id))
             cancelled = await self.agy_runner.cancel_chat(chat_id)
             if cancelled:
                 await self.send_message(
                     chat_id,
                     "🛑 已终止当前正在进行的回复。",
+                    reply_to_message_id=user_msg_id,
+                )
+            elif cleared > 0:
+                await self.send_message(
+                    chat_id,
+                    "🛑 已清空等待队列中的待处理消息。",
                     reply_to_message_id=user_msg_id,
                 )
             else:

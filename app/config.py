@@ -41,6 +41,13 @@ class Settings(BaseSettings):
     codex_model: str = ""
     codex_timeout_seconds: int = 180
     annotation_window_minutes: int = 10
+
+    # Shared Inbound Coalescing (QQ & Telegram)
+    message_coalesce_text_ms: int = 800
+    message_coalesce_media_ms: int = 1500
+    message_coalesce_max_wait_ms: int = 8000
+    message_coalesce_max_batch_size: int = 20
+
     host: str = "127.0.0.1"
     port: int = 8765
 

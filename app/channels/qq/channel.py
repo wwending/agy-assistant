@@ -405,6 +405,7 @@ class QQChannel(Channel):
             try:
                 attachment.local_path = await self._download_attachment(attachment)
             except Exception as exc:
+                attachment.error = type(exc).__name__
                 logger.warning(
                     "Failed to download QQ attachment %s (%s)",
                     attachment.filename,

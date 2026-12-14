@@ -32,6 +32,7 @@ from .base import (
     sanitize_outbound_urls,
     split_message_chunks,
 )
+from .coalescer import InboundCoalescer
 from .registry import ChannelRegistry
 
 if TYPE_CHECKING:
@@ -71,6 +72,14 @@ class _PendingEnrichment:
     session_key: str
     reply_to_message_id: str | None
     received_at: float
+
+
+@dataclass
+class _RouterTurnItem:
+    channel: Channel
+    msg: InboundMessage
+    text: str
+    force_deep: bool = False
 
 
 class _Session(Protocol):
@@ -226,6 +235,15 @@ class AssistantRouter:
         self._clock = clock
         self._pending_enrichments: dict[str, list[_PendingEnrichment]] = {}
         self._background_tasks: set[asyncio.Task[None]] = set()
+        self._coalescer = InboundCoalescer[_RouterTurnItem, list[OutboundMessage]](
+            handler=self._run_turn_batch,
+            cancelled_result=list,
+            text_debounce_ms=settings.message_coalesce_text_ms,
+            media_debounce_ms=settings.message_coalesce_media_ms,
+            max_wait_ms=settings.message_coalesce_max_wait_ms,
+            max_batch_size=settings.message_coalesce_max_batch_size,
+            clock=clock,
+        )
         self.plugin_context = (
             plugin_context
             if plugin_context is not None
@@ -249,6 +267,7 @@ class AssistantRouter:
         reply_to_message_id: str | None = None,
         parse_mode: str | None = None,
         metadata: dict[str, Any] | None = None,
+        reply_all_chunks: bool = False,
     ) -> list[OutboundMessage]:
         if not channel.capabilities.supports_markdown:
             parse_mode = None
@@ -259,7 +278,7 @@ class AssistantRouter:
             reply = OutboundMessage(
                 session_key,
                 chunk,
-                reply_to_message_id if index == 0 else None,
+                reply_to_message_id if (reply_all_chunks or index == 0) else None,
                 parse_mode,
                 dict(metadata or {}),
             )
@@ -343,7 +362,7 @@ class AssistantRouter:
                 )
             return sent
 
-        sent.extend(await self._run_turn(channel, msg, msg.text))
+        sent.extend(await self._submit_turn(channel, msg, msg.text, force_deep=False))
         return sent
 
     async def _dispatch_core(
@@ -387,8 +406,9 @@ class AssistantRouter:
             else:
                 text = DISABLED_CHAT_MESSAGE
         elif command == "/deep":
-            return await self._run_turn(channel, msg, arg, force_deep=True)
+            return await self._submit_turn(channel, msg, arg, force_deep=True)
         elif command == "/new":
+            self._coalescer.clear_pending(msg.session_key)
             runner.reset_session(msg.session_key)
             text = "已开始新会话。"
         elif command == "/compact":
@@ -408,6 +428,7 @@ class AssistantRouter:
             )
             text = f"当前模型：{model}"
         else:  # /stop
+            self._coalescer.clear_pending(msg.session_key)
             cancelled = await runner.cancel_chat(msg.session_key)
             text = "已停止当前请求。" if cancelled else "当前没有运行中的请求。"
         return await self.send_reply(
@@ -631,6 +652,7 @@ class AssistantRouter:
 
     async def cancel_background_tasks(self) -> None:
         """Cancel and await any background tasks spawned by commands (e.g. `/brief now`)."""
+        await self._coalescer.shutdown()
         tasks = list(self._background_tasks)
         self._background_tasks.clear()
         for task in tasks:
@@ -907,6 +929,67 @@ class AssistantRouter:
             articles = storage.list_articles(sort="recent", limit=8)
         return "\n".join(f"• {article.title}" for article in articles) or "暂无相关的文章。"
 
+    async def _submit_turn(
+        self, channel: Channel, msg: InboundMessage, text: str, *, force_deep: bool = False
+    ) -> list[OutboundMessage]:
+        runner = self.agy_runner
+        if runner is None:
+            return []
+        if not is_backend_enabled(runner):
+            return await self._run_turn(channel, msg, text, force_deep=force_deep)
+        item = _RouterTurnItem(channel=channel, msg=msg, text=text, force_deep=force_deep)
+        return await self._coalescer.submit(msg.session_key, item, is_media=bool(msg.attachments))
+
+    async def _run_turn_batch(
+        self, session_key: str, items: list[_RouterTurnItem]
+    ) -> list[OutboundMessage]:
+        anchor = items[-1]
+        channel = anchor.channel
+        anchor_msg = anchor.msg
+        force_deep = any(item.force_deep for item in items)
+
+        text_parts = [sanitize_assistant_prompt(item.text) for item in items if item.text.strip()]
+        merged_text = "\n\n".join(text_parts)
+        attachments = [att for item in items for att in item.msg.attachments]
+
+        if attachments and not merged_text and all(att.error for att in attachments):
+            details = "、".join(f"{att.filename}（{att.error}）" for att in attachments)
+            return await self.send_reply(
+                channel,
+                session_key,
+                f"附件下载失败，未能获取内容：{details}",
+                reply_to_message_id=anchor_msg.message_id,
+                reply_all_chunks=(channel.name == "qq"),
+            )
+
+        if attachments:
+            has_local = any(att.local_path is not None for att in attachments)
+            lines = []
+            for att in attachments:
+                if att.local_path is not None:
+                    lines.append(f"- {att.filename} ({att.local_path})")
+                elif att.error:
+                    lines.append(f"- {att.filename}（下载失败：{att.error}）")
+                else:
+                    lines.append(f"- {att.filename}（未下载到本地工作区）")
+            if not merged_text:
+                merged_text = (
+                    "请查看以下附件并结合上下文回答。"
+                    if has_local
+                    else "用户发送了附件，但未能下载到本地工作区。"
+                )
+            header = "附件（已保存的文件请用 read_file 查看）：" if has_local else "附件："
+            prompt = f"{merged_text}\n\n{header}\n" + "\n".join(lines)
+        else:
+            prompt = merged_text
+
+        return await self._run_turn_prompt(
+            channel,
+            anchor_msg,
+            prompt,
+            force_deep=force_deep,
+        )
+
     async def _run_turn(
         self, channel: Channel, msg: InboundMessage, text: str, *, force_deep: bool = False
     ) -> list[OutboundMessage]:
@@ -921,25 +1004,22 @@ class AssistantRouter:
                 result.response or DISABLED_CHAT_MESSAGE,
                 reply_to_message_id=msg.message_id,
             )
-        prompt = sanitize_assistant_prompt(text)
-        if msg.attachments:
-            has_local = any(attachment.local_path is not None for attachment in msg.attachments)
-            lines = [
-                f"- {attachment.filename} ({attachment.local_path})"
-                if attachment.local_path is not None
-                else f"- {attachment.filename}（未下载到本地工作区）"
-                for attachment in msg.attachments
-            ]
-            attachments = "\n".join(lines)
-            if has_local:
-                if not prompt.strip():
-                    prompt = "请查看以下附件并结合上下文回答。"
-                header = "附件（已保存的文件请用 read_file 查看）："
-            else:
-                if not prompt.strip():
-                    prompt = "用户发送了附件，但未能下载到本地工作区。"
-                header = "附件："
-            prompt = f"{prompt}\n\n{header}\n{attachments}".lstrip()
+        return await self._run_turn_batch(
+            msg.session_key,
+            [_RouterTurnItem(channel=channel, msg=msg, text=text, force_deep=force_deep)],
+        )
+
+    async def _run_turn_prompt(
+        self,
+        channel: Channel,
+        msg: InboundMessage,
+        prompt: str,
+        *,
+        force_deep: bool = False,
+    ) -> list[OutboundMessage]:
+        runner = self.agy_runner
+        if runner is None:
+            return []
         if channel.capabilities.supports_typing_indicator:
             try:
                 await channel.send_typing(msg.session_key)
@@ -1024,5 +1104,9 @@ class AssistantRouter:
                     sent.append(reply)
                 return sent
         return await self.send_reply(
-            channel, msg.session_key, final, reply_to_message_id=msg.message_id
+            channel,
+            msg.session_key,
+            final,
+            reply_to_message_id=msg.message_id,
+            reply_all_chunks=(channel.name == "qq"),
         )
