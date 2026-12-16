@@ -15,5 +15,5 @@ We open-source this repository (`agy-assistant`) while continuing to deploy and 
 ## Consequences
 
 - `workspace_template/GEMINI.md`, `workspace_template/MEMORY.md`, and `workspace_template/.agents/skills/` contain strictly generic, reusable blueprints with no private identity, domains, or personal history.
-- `private_overlay/` is ignored in `.gitignore` and holds personal overrides (`GEMINI.md`, `MEMORY.md`, optional `skills/`, and any private historical exports).
+- `private_overlay/` is ignored in `.gitignore` and holds personal overrides (`GEMINI.md`, `MEMORY.md`, optional `skills/`, additive `mcp_config.json` and `settings.json` permission rules, and any private historical exports).
 - Assistant display name in Telegram UI is externalized to the `ASSISTANT_NAME` environment variable (defaulting to `Assistant`) rather than hardcoded in source code.

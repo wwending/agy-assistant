@@ -21,6 +21,10 @@ SENSITIVE_PATTERNS: list[tuple[re.Pattern[str], str]] = [
         "Blocked access to service .env file",
     ),
     (
+        re.compile(r"(?:^|[\s\"'=:,;/])(/app/private_overlay(?:/|$|[\s\"';&|]))", re.IGNORECASE),
+        "Blocked access to /app/private_overlay",
+    ),
+    (
         re.compile(r"(?<![A-Za-z0-9_])\.env(?:\.[A-Za-z0-9_-]+)?(?![A-Za-z0-9_/-])"),
         "Blocked access to .env secret file",
     ),

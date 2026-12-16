@@ -75,7 +75,7 @@ The version-controlled, sanitized blueprint of system rules, hooks, skills, and 
 _Avoid_: Defaults, boilerplate, seed dump
 
 **Private Overlay**:
-The gitignored local layer of personal persona rules, Memory, and custom skills applied on top of the Workspace Template during private deployment without ever entering version control.
+The gitignored local layer of personal persona rules, Memory, custom skills, and optional additive MCP server and permission configs (`mcp_config.json`, `settings.json`) applied on top of the Workspace Template during private deployment without ever entering version control.
 _Avoid_: Secret config, fork, patch
 
 ## Multi-Channel & Extensions

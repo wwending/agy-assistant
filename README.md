@@ -60,7 +60,7 @@ See [ADR-0007 (Multi-Channel Plugin Architecture)](docs/adr/0007-multi-channel-p
 
 ## Deployment (Docker Compose — Primary)
 
-The core `Dockerfile` builds a neutral pure-Python image with **no `agy` binary baked in**. Container startup runs an idempotent entrypoint (`deploy/docker-entrypoint.sh`) that initializes `DATA_DIR` and, when an assistant workspace is active, syncs hooks, skills, `settings.json`, and local MCP config without clobbering live `GEMINI.md`, `MEMORY.md`, or `memory/`.
+The core `Dockerfile` builds a neutral pure-Python image with **no `agy` binary baked in**. Container startup runs an idempotent entrypoint (`deploy/docker-entrypoint.sh`) that initializes `DATA_DIR` and, when an assistant workspace is active, syncs hooks and skills, merges optional `private_overlay/settings.json` permissions and `private_overlay/mcp_config.json` servers into the rendered configuration, and preserves live `GEMINI.md`, `MEMORY.md`, and `memory/`.
 
 ### 1. Quick Start — Pure Knowledge Base Mode
 
@@ -91,6 +91,15 @@ Caddy (`deploy/Caddyfile.docker`) automatically provisions TLS certificates and 
 To enable the full `agy` Personal Assistant & Enrichment backend while keeping the base Docker image neutral:
 
 1. **(Optional) Personalize via Private Overlay**: Place your personal `GEMINI.md`, `MEMORY.md`, or custom `skills/` inside `./private_overlay/` (gitignored — see [ADR-0006](docs/adr/0006-separate-public-workspace-template-from-private-overlay.md)).
+   - **Custom MCP servers & explicit permissions**: To add third-party MCP servers (for example `amap-maps`) that survive container restarts and image rebuilds, define them in `./private_overlay/mcp_config.json` (`chmod 600` recommended; merged with the built-in `mcpServers`) and explicitly grant tool access in `./private_overlay/settings.json`:
+     ```json
+     {
+       "permissions": {
+         "allow": ["mcp(amap-maps/*)"]
+       }
+     }
+     ```
+     Only additive `permissions` (`allow`, `ask`, `deny`) are accepted in `private_overlay/settings.json`; built-in MCP endpoints, sandbox defaults, and security `deny` rules (including blocking assistant runtime reads of `/app/private_overlay/`) are always preserved.
 2. Install `agy` on the host (default `/usr/local/bin/agy`, or set `AGY_HOST_BIN` in `.env`) and start with `docker-compose.agy.yml` (add `--profile caddy` if you also want built-in HTTPS):
    ```bash
    docker compose -f docker-compose.yml -f docker-compose.agy.yml up -d

@@ -89,6 +89,12 @@ def test_session_start_hook_handles_empty_workspace_and_empty_stdin(tmp_path: Pa
     "case_name,tool_name,args",
     [
         ("read_service_env", "read_file", {"Path": "/opt/wechat-article-kb/.env"}),
+        ("read_private_overlay", "read_file", {"Path": "/app/private_overlay/mcp_config.json"}),
+        (
+            "shell_cat_private_overlay",
+            "run_command",
+            {"CommandLine": "cat /app/private_overlay/mcp_config.json"},
+        ),
         ("read_relative_env", "read_file", {"Path": ".env"}),
         ("read_root_dir", "read_file", {"Path": "/root/.bashrc"}),
         ("read_root_ssh", "read_file", {"Path": "/root/.ssh/id_rsa"}),
@@ -168,6 +174,14 @@ def test_pre_tool_guard_denies_sensitive_and_dangerous_operations(
         ("read_daily_log", "read_file", {"Path": "memory/2026-11-26.md"}),
         ("read_inbox_image", "read_file", {"Path": "/home/assistant/agy/inbox/20261126_photo.jpg"}),
         ("write_memory_md", "write_file", {"Path": "MEMORY.md", "Content": "# 长期记忆\n"}),
+        (
+            "write_memory_md_mentioning_private_overlay",
+            "write_file",
+            {
+                "Path": "MEMORY.md",
+                "Content": "# 部署笔记\n通过 private_overlay 配置扩展能力。\n",
+            },
+        ),
         (
             "edit_daily_log",
             "edit_file",
@@ -256,6 +270,7 @@ def test_workspace_template_limits_json_schemas_and_line_endings() -> None:
         "read_file(/etc/shadow)",
         "read_file(/root/)",
         "read_file(/opt/wechat-article-kb/.env)",
+        "read_file(/app/private_overlay/)",
     ):
         assert required_deny in settings_data["permissions"]["deny"]
 
