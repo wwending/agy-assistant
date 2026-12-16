@@ -32,7 +32,8 @@
       "write_file(/home/assistant/agy/settings.json)",
       "read_file(/etc/shadow)",
       "read_file(/root/)",
-      "read_file(/opt/wechat-article-kb/.env)"
+      "read_file(/opt/wechat-article-kb/.env)",
+      "read_file(/app/private_overlay/)"
     ]
   }
 }

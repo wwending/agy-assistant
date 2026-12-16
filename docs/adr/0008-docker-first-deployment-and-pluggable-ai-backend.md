@@ -15,7 +15,7 @@ We migrate Linux deployment completely from host `systemd` service scripts to Do
 
 ## Consequences
 
-- `deploy/docker-entrypoint.sh` runs idempotently on every container start: it ensures `DATA_DIR` exists, bootstraps `workspace_template/` and optional read-only `private_overlay/` when an `agy` workspace is configured, renders `mcp_config.json` from `MCP_BEARER_TOKEN`, and never overwrites live `GEMINI.md`, `MEMORY.md`, or `memory/`.
+- `deploy/docker-entrypoint.sh` runs idempotently on every container start: it ensures `DATA_DIR` exists, bootstraps `workspace_template/` and optional read-only `private_overlay/` when an `agy` workspace is configured, renders `mcp_config.json` from `MCP_BEARER_TOKEN` while merging optional `private_overlay/mcp_config.json` and additive `private_overlay/settings.json` permissions (`permissions.allow`/`ask`/`deny`), and never overwrites live `GEMINI.md`, `MEMORY.md`, or `memory/`.
 - In Docker, `docker-compose.agy.yml` defaults `AGY_ENABLE_SANDBOX=false` so the container remains unprivileged; isolation relies on the container boundary, the non-root `assistant` user, stripped Channel secrets, and workspace `settings.json` / `PreToolUse` hooks.
 - `docker-compose.yml` binds the app port to `127.0.0.1` by default, adds `host.docker.internal:host-gateway` for optional host proxy access, and keeps Caddy opt-in under `profiles: ["caddy"]` for users who already run a reverse proxy.
 - When `AI_BACKEND` resolves to `none`, Article Capture, Web UI browsing, Annotations, `/weblogin`, and MCP search continue operating normally while Enrichment and Proactive Jobs skip backend execution gracefully instead of failing on missing binaries.

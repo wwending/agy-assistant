@@ -94,67 +94,36 @@ init_assistant_workspace() {
     cp -a "$OVERLAY_DIR/skills/." "$workspace_dir/.agents/skills/"
   fi
 
-  # Sync settings.json (mode 0600), rendering absolute sandbox rules for active paths
+  # Sync settings.json (mode 0600), merging optional private_overlay/settings.json
+  # and rendering absolute sandbox rules for active paths
   local settings_target="$assistant_home/.gemini/antigravity-cli/settings.json"
+  local settings_overlay="$OVERLAY_DIR/settings.json"
   if [[ -f "$TEMPLATE_DIR/settings.json" ]]; then
     if command -v python3 >/dev/null 2>&1; then
-      python3 - "$TEMPLATE_DIR/settings.json" "$settings_target" "${workspace_dir%/}" "${assistant_home%/}" <<'PY'
-import json
-import os
-import sys
-from pathlib import Path
-
-src_path = Path(sys.argv[1])
-dst_path = Path(sys.argv[2])
-workspace_dir = sys.argv[3]
-assistant_home = sys.argv[4]
-
-data = json.loads(src_path.read_text(encoding="utf-8"))
-perms = data.get("permissions")
-if isinstance(perms, dict):
-    for key in ("allow", "ask", "deny"):
-        rules = perms.get(key)
-        if isinstance(rules, list):
-            perms[key] = [
-                rule.replace("/home/assistant/agy", workspace_dir).replace(
-                    "/home/assistant/.gemini", f"{assistant_home}/.gemini"
-                )
-                if isinstance(rule, str)
-                else rule
-                for rule in rules
-            ]
-
-dst_path.parent.mkdir(parents=True, exist_ok=True)
-dst_path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-os.chmod(dst_path, 0o600)
-PY
+      PYTHONPATH="$APP_DIR${PYTHONPATH:+:$PYTHONPATH}" python3 -m app.workspace_overlay settings \
+        --template "$TEMPLATE_DIR/settings.json" \
+        --overlay "$settings_overlay" \
+        --output "$settings_target" \
+        --workspace-dir "${workspace_dir%/}" \
+        --assistant-home "${assistant_home%/}" \
+        --template-workspace "/home/assistant/agy" \
+        --template-gemini "/home/assistant/.gemini"
     else
       install -m 0600 "$TEMPLATE_DIR/settings.json" "$settings_target"
     fi
   fi
 
-  # Render MCP config from MCP_BEARER_TOKEN environment variable (mode 0600); skip gracefully if unset
+  # Render MCP config from MCP_BEARER_TOKEN and optional private_overlay/mcp_config.json (mode 0600)
   local mcp_template="$TEMPLATE_DIR/.agents/mcp_config.json.template"
+  local mcp_overlay="$OVERLAY_DIR/mcp_config.json"
   local mcp_target="$workspace_dir/.agents/mcp_config.json"
   local mcp_global_target="$assistant_home/.gemini/config/mcp_config.json"
-  if [[ -n "${MCP_BEARER_TOKEN:-}" && -f "$mcp_template" ]]; then
-    python3 - "$mcp_template" "$mcp_target" "$mcp_global_target" <<'PY'
-import os
-import sys
-from pathlib import Path
-
-token = os.environ.get("MCP_BEARER_TOKEN", "").strip()
-if not token:
-    sys.exit(0)
-
-tmpl_path = Path(sys.argv[1])
-out_paths = [Path(p) for p in sys.argv[2:]]
-rendered = tmpl_path.read_text(encoding="utf-8").replace("__MCP_BEARER_TOKEN__", token)
-for out_path in out_paths:
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(rendered, encoding="utf-8")
-    os.chmod(out_path, 0o600)
-PY
+  if [[ ( -n "${MCP_BEARER_TOKEN:-}" && -f "$mcp_template" ) || -f "$mcp_overlay" ]]; then
+    PYTHONPATH="$APP_DIR${PYTHONPATH:+:$PYTHONPATH}" python3 -m app.workspace_overlay mcp \
+      --template "$mcp_template" \
+      --overlay "$mcp_overlay" \
+      --output "$mcp_target" \
+      --output "$mcp_global_target"
   fi
 
   # Initialize git repository in workspace to bound upward rule discovery
