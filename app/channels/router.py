@@ -339,25 +339,29 @@ class AssistantRouter:
             msg.text, urls=urls, has_media=bool(msg.attachments)
         ):
             for url in urls:
+                article_id = ""
                 try:
                     capture = await self.service.capture_url(url, source=msg.channel)
-                    if getattr(capture, "enrichment_queued", False):
-                        article_id = getattr(capture.article, "id", "")
-                        if article_id:
-                            self._register_pending_enrichment(
-                                article_id=article_id,
-                                channel_name=channel.name,
-                                session_key=msg.session_key,
-                                reply_to_message_id=msg.message_id,
-                                received_at=received_at,
-                            )
+                    article_id = getattr(capture.article, "id", "") or ""
+                    if getattr(capture, "enrichment_queued", False) and article_id:
+                        self._register_pending_enrichment(
+                            article_id=article_id,
+                            channel_name=channel.name,
+                            session_key=msg.session_key,
+                            reply_to_message_id=msg.message_id,
+                            received_at=received_at,
+                        )
                     confirmation = self._format_capture_confirmation(capture, channel)
                 except Exception:
                     logger.exception("URL capture failed on channel %s", msg.channel)
                     confirmation = f"收录失败：{url}"
                 sent.extend(
                     await self.send_reply(
-                        channel, msg.session_key, confirmation, reply_to_message_id=msg.message_id
+                        channel,
+                        msg.session_key,
+                        confirmation,
+                        reply_to_message_id=msg.message_id,
+                        metadata={"article_id": article_id} if article_id else None,
                     )
                 )
             return sent
@@ -384,7 +388,14 @@ class AssistantRouter:
         elif command == "/weblogin":
             text = self._format_weblogin(channel, msg)
         elif command in {"/recent", "/accounts", "/search", "/note"}:
-            text = self._article_command(command, arg, msg.channel)
+            quoted_article_id = (
+                str(msg.metadata.get("quoted_article_id") or "").strip() or None
+                if command == "/note"
+                else None
+            )
+            text = self._article_command(
+                command, arg, msg.channel, quoted_article_id=quoted_article_id
+            )
         elif command == "/deep" and not arg:
             text = (
                 DISABLED_CHAT_MESSAGE
@@ -625,7 +636,12 @@ class AssistantRouter:
                             else None
                         )
                         await channel.send_message(
-                            OutboundMessage(target.session_key, chunk, reply_to_message_id=reply_id)
+                            OutboundMessage(
+                                target.session_key,
+                                chunk,
+                                reply_to_message_id=reply_id,
+                                metadata={"article_id": article.id},
+                            )
                         )
                         sent_index = index + 1
                     continue
@@ -642,7 +658,9 @@ class AssistantRouter:
                     if sent_index > 0:
                         formatted = "".join(chunks[sent_index:])
 
-            delivered, _ = await self.channel_registry.send_proactive(target.session_key, formatted)
+            delivered, _ = await self.channel_registry.send_proactive(
+                target.session_key, formatted, article_id=article.id
+            )
             if not delivered:
                 logger.warning(
                     "Could not deliver enrichment notification for article %s to %s",
@@ -891,7 +909,14 @@ class AssistantRouter:
         lines.append("登录后 10 分钟内，可前往 /settings 页面免旧密码直接重设网页密码。")
         return "\n".join(lines)
 
-    def _article_command(self, command: str, arg: str, channel_name: str) -> str:
+    def _article_command(
+        self,
+        command: str,
+        arg: str,
+        channel_name: str,
+        *,
+        quoted_article_id: str | None = None,
+    ) -> str:
         if self.service is None:
             return "知识库暂不可用。"
         storage = self.service.storage
@@ -906,8 +931,14 @@ class AssistantRouter:
                 article = storage.get_article(article_id)
                 missing = "未找到指定文章。"
             else:
-                article = storage.get_latest_captured_article(within_minutes=None)
                 content = arg
+                article = (
+                    storage.get_article(quoted_article_id)
+                    if quoted_article_id is not None
+                    else None
+                )
+                if article is None:
+                    article = storage.get_latest_captured_article(within_minutes=None)
                 missing = "暂无可添加笔记的文章。"
             if article is None:
                 return missing
@@ -983,12 +1014,62 @@ class AssistantRouter:
         else:
             prompt = merged_text
 
+        quoted_prefixes = self._build_quoted_context_prefixes(items)
+        if quoted_prefixes:
+            prefix_block = "\n\n".join(quoted_prefixes)
+            prompt = f"{prefix_block}\n\n{prompt}" if prompt else prefix_block
+
         return await self._run_turn_prompt(
             channel,
             anchor_msg,
             prompt,
             force_deep=force_deep,
         )
+
+    def _build_quoted_context_prefixes(self, items: list[_RouterTurnItem]) -> list[str]:
+        prefixes: list[str] = []
+        seen_quote_ids: set[str] = set()
+        seen_article_ids: set[str] = set()
+        has_missing_quote = False
+        role_labels = {"assistant": "助手", "user": "用户"}
+
+        for item in items:
+            quoted = item.msg.metadata.get("quoted_message")
+            if isinstance(quoted, dict):
+                quoted_id = str(quoted.get("message_id") or "").strip()
+                if quoted_id:
+                    if quoted_id in seen_quote_ids:
+                        continue
+                    seen_quote_ids.add(quoted_id)
+
+                article_id = str(quoted.get("article_id") or "").strip()
+                if article_id and self.service is not None and article_id not in seen_article_ids:
+                    article = self.service.storage.get_article(article_id)
+                    if article is not None:
+                        seen_article_ids.add(article.id)
+                        prefixes.append(
+                            f"[上下文提示：用户正在回复知识库文章《{article.title}》"
+                            f"(article_id: {article.id}, 公众号: {article.official_account})；"
+                            "如需要原文请调用 wechat-kb.get_article，如需记录批注可调用 wechat-kb.add_annotation]"
+                        )
+
+                raw_text = quoted.get("text")
+                if isinstance(raw_text, str) and raw_text.strip():
+                    snippet = raw_text.strip()
+                    if len(snippet) > 600:
+                        snippet = snippet[:600].rstrip() + "…"
+                    role = str(quoted.get("role") or "").strip().lower()
+                    role_label = role_labels.get(role, "历史")
+                    prefixes.append(f"[用户引用了之前的{role_label}消息：\n{snippet}\n]")
+            elif item.msg.metadata.get("quoted_message_missing"):
+                has_missing_quote = True
+
+        if not prefixes and has_missing_quote:
+            prefixes.append(
+                "[提示：用户引用了一条历史消息，但系统未缓存该消息原文，"
+                "请结合当前消息回答或在需要时向用户确认引用内容。]"
+            )
+        return prefixes
 
     async def _run_turn(
         self, channel: Channel, msg: InboundMessage, text: str, *, force_deep: bool = False

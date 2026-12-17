@@ -1145,3 +1145,258 @@ async def test_qq_attachment_size_limit_collision_and_stop_cleanup(settings, tmp
     await owned_channel.stop()
     assert media_client.is_closed
     assert owned_channel._media_http is None
+
+
+async def test_qq_message_reference_parsing_and_quote_context_injection(settings, tmp_path):
+    from app.channels import ChannelRegistry
+    from app.channels.qq import QQMessageContextStore
+
+    settings.qq_allow_group_chat = True
+    settings.allowed_qq_group_openids = "team"
+    settings.allowed_qq_user_openids = "person,other"
+    settings.message_coalesce_text_ms = 0
+
+    store = QQMessageContextStore(settings.assistant_db_path)
+    registry = ChannelRegistry()
+    runner = AsyncMock()
+    runner.backend_name = "agy"
+    runner.is_enabled = True
+    runner.run_turn.side_effect = [
+        SimpleNamespace(response="第一条助手长回复" + "X" * 10),
+        SimpleNamespace(response="已收到引用"),
+        SimpleNamespace(response="群聊首条"),
+        SimpleNamespace(response="群聊收到"),
+        SimpleNamespace(response="降级回答"),
+        SimpleNamespace(response="隔离回答"),
+    ]
+    router = AssistantRouter(settings=settings, channel_registry=registry, agy_runner=runner)
+
+    send_seq = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal send_seq
+        url = str(request.url)
+        if url == "https://bots.qq.com/app/getAppAccessToken":
+            return httpx.Response(200, json={"access_token": "tok-q", "expires_in": 7200})
+        if "/messages" in url:
+            send_seq += 1
+            return httpx.Response(200, json={"id": f"bot-msg-{send_seq}"})
+        return httpx.Response(404)
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    channel = QQChannel(settings, router, http_client=client, message_store=store)
+    registry.register(channel)
+
+    try:
+        # 1. User sends initial C2C message, assistant replies -> bot-msg-1 cached
+        await channel.handle_gateway_event(C2C, direct_payload("先帮我看下这个", "user-msg-1"))
+        assert store.get("user-msg-1", session_key=SESSION).text == "先帮我看下这个"
+        cached_bot = store.get("bot-msg-1", session_key=SESSION)
+        assert cached_bot is not None
+        assert "第一条助手长回复" in cached_bot.text
+
+        # 2. User quotes assistant reply bot-msg-1
+        await channel.handle_gateway_event(
+            C2C,
+            {
+                "id": "user-msg-2",
+                "author": {"user_openid": "person"},
+                "content": "这个提醒我明天修一下",
+                "message_reference": {"message_id": "bot-msg-1"},
+            },
+        )
+        prompt_2 = runner.run_turn.await_args_list[1].args[1]
+        assert "[用户引用了之前的助手消息：" in prompt_2
+        assert "第一条助手长回复" in prompt_2
+        assert "这个提醒我明天修一下" in prompt_2
+
+        # 3. Group message quoting user-msg-g1 cached in group session
+        await channel.handle_gateway_event(
+            GROUP,
+            {
+                "id": "group-msg-1",
+                "group_openid": "team",
+                "author": {"member_openid": "person"},
+                "content": "<@bot_id> 原消息内容",
+            },
+        )
+        await channel.handle_gateway_event(
+            GROUP,
+            {
+                "id": "group-msg-2",
+                "group_openid": "team",
+                "author": {"member_openid": "person"},
+                "content": "<@bot_id> 补充这条",
+                "message_reference": {"message_id": "group-msg-1"},
+            },
+        )
+        prompt_3 = runner.run_turn.await_args_list[3].args[1]
+        assert "[用户引用了之前的用户消息：" in prompt_3
+        assert "原消息内容" in prompt_3
+        assert "补充这条" in prompt_3
+
+        # 4. Missing quote ID degrades gracefully
+        await channel.handle_gateway_event(
+            C2C,
+            {
+                "id": "user-msg-3",
+                "author": {"user_openid": "person"},
+                "content": "看上面",
+                "message_reference": {"message_id": "unknown-msg-999"},
+            },
+        )
+        prompt_4 = runner.run_turn.await_args_list[4].args[1]
+        assert "系统未缓存该消息原文" in prompt_4
+        assert "看上面" in prompt_4
+
+        # 5. Cross-session isolation: 'other' quoting person's bot-msg-1 must NOT see person's text
+        await channel.handle_gateway_event(
+            C2C,
+            {
+                "id": "other-msg-1",
+                "author": {"user_openid": "other"},
+                "content": "偷看别人消息",
+                "message_reference": {"message_id": "bot-msg-1"},
+            },
+        )
+        prompt_5 = runner.run_turn.await_args_list[5].args[1]
+        assert "第一条助手长回复" not in prompt_5
+        assert "系统未缓存该消息原文" in prompt_5
+    finally:
+        await client.aclose()
+
+
+async def test_qq_quote_article_card_context_and_note_binding(settings):
+    from app.channels import ChannelRegistry
+    from app.channels.qq import QQMessageContextStore
+
+    settings.message_coalesce_text_ms = 0
+    store = QQMessageContextStore(settings.assistant_db_path)
+    registry = ChannelRegistry()
+    runner = AsyncMock()
+    runner.backend_name = "agy"
+    runner.is_enabled = True
+    runner.run_turn.return_value = SimpleNamespace(response="了解，已查看文章上下文")
+
+    article = ArticleDetail(
+        id="8bce802fe46b7d49",
+        canonical_url="https://mp.weixin.qq.com/s/ImgEnglish",
+        original_url="https://mp.weixin.qq.com/s/ImgEnglish",
+        title="这些才是邪修学英语的方法！",
+        official_account="戏谑江湖",
+        publish_time=None,
+        source_type="wechat",
+        first_captured_at="2026-12-16T00:05:00+00:00",
+        last_captured_at="2026-12-16T00:05:00+00:00",
+        markdown_content="![](/media/8bce802fe46b7d49/img_001.jpg)",
+        summary="图片方法汇总",
+        status="enriched",
+    )
+    newer_article = article.model_copy(update={"id": "newer_art_02", "title": "较新的文章"})
+
+    service = AsyncMock()
+    service.capture_url.return_value = CaptureResult(
+        article=article.model_copy(update={"status": "unenriched"}),
+        is_recapture=False,
+        enrichment_queued=True,
+    )
+    service.storage = AsyncMock()
+    service.storage.get_article = lambda aid: (
+        article if aid == article.id else newer_article if aid == newer_article.id else None
+    )
+    service.storage.get_latest_captured_article = lambda within_minutes=None: newer_article
+    service.storage.add_annotation = lambda aid, content, source="qq": Annotation(
+        id=1, article_id=aid, content=content, source=source, created_at="2026-12-16T00:08:00Z"
+    )
+
+    router = AssistantRouter(
+        settings=settings,
+        channel_registry=registry,
+        service=service,
+        agy_runner=runner,
+        passive_reply_ttl_seconds=0.0,  # Force proactive delivery for on_enriched card
+    )
+
+    send_seq = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal send_seq
+        url = str(request.url)
+        if url == "https://bots.qq.com/app/getAppAccessToken":
+            return httpx.Response(200, json={"access_token": "tok-art", "expires_in": 7200})
+        if "/messages" in url:
+            send_seq += 1
+            return httpx.Response(200, json={"id": f"card-msg-{send_seq}"})
+        return httpx.Response(404)
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    channel = QQChannel(settings, router, http_client=client, message_store=store)
+    registry.register(channel)
+
+    try:
+        await channel.handle_gateway_event(
+            C2C, direct_payload("https://mp.weixin.qq.com/s/ImgEnglish", "in-url-1")
+        )
+        # card-msg-1 is the capture confirmation
+        assert store.get("card-msg-1", session_key=SESSION).article_id == article.id
+
+        # Proactive on_enriched card -> card-msg-2 cached with article_id
+        await router.on_enriched(article)
+        proactive_rec = store.get("card-msg-2", session_key=SESSION)
+        assert proactive_rec is not None
+        assert proactive_rec.article_id == article.id
+
+        # User quotes the proactive enriched card in QQ
+        await channel.handle_gateway_event(
+            C2C,
+            {
+                "id": "in-quote-card",
+                "author": {"user_openid": "person"},
+                "content": "这个提醒我明天修一下这个bug",
+                "message_reference": {"message_id": "card-msg-2"},
+            },
+        )
+        prompt = runner.run_turn.await_args.args[1]
+        assert "用户正在回复知识库文章《这些才是邪修学英语的方法！》" in prompt
+        assert article.id in prompt
+        assert "wechat-kb.get_article" in prompt
+        assert "[用户引用了之前的助手消息：" in prompt
+        assert "这个提醒我明天修一下这个bug" in prompt
+
+        # /note quoting the article card binds to quoted article instead of newer_article
+        recorded_notes: list[tuple[str, str, str]] = []
+        service.storage.add_annotation = lambda aid, content, source="qq": (
+            recorded_notes.append((aid, content, source))
+            or Annotation(id=2, article_id=aid, content=content, source=source, created_at="now")
+        )
+        await channel.handle_gateway_event(
+            C2C,
+            {
+                "id": "in-note-quote",
+                "author": {"user_openid": "person"},
+                "content": "/note 待修复纯图整理",
+                "message_reference": {"message_id": "card-msg-2"},
+            },
+        )
+        assert recorded_notes == [(article.id, "待修复纯图整理", "qq")]
+    finally:
+        await client.aclose()
+
+
+def test_qq_message_context_store_persistence_and_bounded_pruning(tmp_path):
+    from app.channels.qq import QQMessageContextStore
+
+    db_path = tmp_path / "assistant.sqlite3"
+    store1 = QQMessageContextStore(db_path, max_entries=3, max_text_chars=10)
+    store1.record("m1", SESSION, "user", "0123456789ABCDEF")
+    store1.record("m2", SESSION, "assistant", "second", article_id="art_2")
+    store1.record("m3", SESSION, "user", "third")
+    store1.record("m4", SESSION, "assistant", "fourth")
+
+    store2 = QQMessageContextStore(db_path, max_entries=3, max_text_chars=10)
+    assert store2.get("m1", session_key=SESSION) is None  # pruned
+    rec2 = store2.get("m2", session_key=SESSION)
+    assert rec2 is not None
+    assert rec2.text == "second"
+    assert rec2.article_id == "art_2"
+    assert store2.get("m4", session_key=SESSION) is not None
