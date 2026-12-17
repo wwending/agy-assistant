@@ -107,7 +107,8 @@ init_assistant_workspace() {
         --workspace-dir "${workspace_dir%/}" \
         --assistant-home "${assistant_home%/}" \
         --template-workspace "/home/assistant/agy" \
-        --template-gemini "/home/assistant/.gemini"
+        --template-gemini "/home/assistant/.gemini" \
+        --enable-terminal-sandbox "${AGY_ENABLE_SANDBOX:-}"
     else
       install -m 0600 "$TEMPLATE_DIR/settings.json" "$settings_target"
     fi

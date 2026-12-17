@@ -13,6 +13,21 @@ from typing import Any
 _PERMISSION_LIST_KEYS: tuple[str, ...] = ("allow", "ask", "deny")
 _ALLOWED_SETTINGS_OVERLAY_TOP_KEYS: frozenset[str] = frozenset({"$schema", "permissions"})
 _ALLOWED_MCP_OVERLAY_TOP_KEYS: frozenset[str] = frozenset({"$schema", "mcpServers"})
+_TRUE_BOOL_VALUES: frozenset[str] = frozenset({"1", "true", "yes", "on"})
+_FALSE_BOOL_VALUES: frozenset[str] = frozenset({"0", "false", "no", "off"})
+
+
+def _parse_optional_bool(raw: str | None, *, label: str) -> bool | None:
+    if raw is None:
+        return None
+    normalized = raw.strip().lower()
+    if not normalized:
+        return None
+    if normalized in _TRUE_BOOL_VALUES:
+        return True
+    if normalized in _FALSE_BOOL_VALUES:
+        return False
+    raise ValueError(f"{label} must be a boolean value (true/false), got: {raw!r}")
 
 
 def _load_json_dict(path: Path, label: str) -> dict[str, Any]:
@@ -89,9 +104,12 @@ def render_settings(
     overlay_path: Path | None = None,
     template_workspace: str = "/home/assistant/agy",
     template_gemini: str = "/home/assistant/.gemini",
+    enable_terminal_sandbox: bool | None = None,
 ) -> dict[str, Any]:
     """Render workspace `settings.json` from template and merge additive overlay permissions."""
     data = _load_json_dict(template_path, "settings template")
+    if enable_terminal_sandbox is not None:
+        data["enableTerminalSandbox"] = enable_terminal_sandbox
 
     overlay_perms: dict[str, list[str]] = {}
     if overlay_path is not None and overlay_path.exists():
@@ -220,6 +238,11 @@ def _build_parser() -> argparse.ArgumentParser:
     settings_parser.add_argument("--assistant-home", required=True)
     settings_parser.add_argument("--template-workspace", default="/home/assistant/agy")
     settings_parser.add_argument("--template-gemini", default="/home/assistant/.gemini")
+    settings_parser.add_argument(
+        "--enable-terminal-sandbox",
+        default=None,
+        help="Optional boolean override for enableTerminalSandbox (falls back to AGY_ENABLE_SANDBOX)",
+    )
 
     mcp_parser = subparsers.add_parser("mcp", help="Render merged mcp_config.json")
     mcp_parser.add_argument("--template", type=Path, default=None)
@@ -236,6 +259,15 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     try:
         if args.command == "settings":
+            raw_sandbox = (
+                args.enable_terminal_sandbox
+                if args.enable_terminal_sandbox is not None
+                else os.environ.get("AGY_ENABLE_SANDBOX")
+            )
+            enable_terminal_sandbox = _parse_optional_bool(
+                raw_sandbox,
+                label="--enable-terminal-sandbox / AGY_ENABLE_SANDBOX",
+            )
             render_settings(
                 template_path=args.template,
                 output_path=args.output,
@@ -244,6 +276,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 overlay_path=args.overlay,
                 template_workspace=args.template_workspace,
                 template_gemini=args.template_gemini,
+                enable_terminal_sandbox=enable_terminal_sandbox,
             )
             return 0
         if args.command == "mcp":
