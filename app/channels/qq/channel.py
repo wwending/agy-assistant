@@ -10,6 +10,7 @@ import re
 import time
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable
+from contextlib import AbstractContextManager, nullcontext
 from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -34,6 +35,7 @@ from ..base import (
 from ..router import extract_urls
 from .auth import QQTokenManager
 from .gateway import QQGatewayClient, QQGatewayStatus, WebSocketConnector
+from .message_store import QQMessageContextStore
 from .sender import QQMessageSender, QQShareLink
 
 if TYPE_CHECKING:
@@ -181,6 +183,26 @@ def _attachments(value: object) -> list[MediaAttachment]:
     return attachments
 
 
+def _extract_message_reference(payload: dict[str, Any]) -> tuple[str | None, str | None]:
+    ref = payload.get("message_reference")
+    if not isinstance(ref, dict):
+        return None, None
+    ref_id = _identifier(ref.get("message_id")) or None
+    raw_content = ref.get("content")
+    ref_content = str(raw_content).strip() if isinstance(raw_content, str) else ""
+    return ref_id, (ref_content or None)
+
+
+def _inbound_cache_summary(text: str, attachments: list[MediaAttachment]) -> str:
+    clean = text.strip()
+    if clean:
+        return clean
+    if attachments:
+        names = "、".join(att.filename for att in attachments[:5] if att.filename)
+        return f"[附件：{names}]" if names else "[附件消息]"
+    return ""
+
+
 class QQChannel(Channel):
     name = "qq"
 
@@ -201,6 +223,7 @@ class QQChannel(Channel):
         friend_add_handler: Callable[[str, str | None], Awaitable[bool]] | None = None,
         blocked_attempt_handler: Callable[[str, str], None] | None = None,
         allowlist_provider: Callable[[], tuple[set[str], set[str], bool]] | None = None,
+        message_store: QQMessageContextStore | None = None,
     ) -> None:
         if dedup_ttl_seconds <= 0 or dedup_max_entries <= 0:
             raise ValueError("QQ message deduplication TTL and size must be positive")
@@ -213,6 +236,11 @@ class QQChannel(Channel):
         self._friend_add_handler = friend_add_handler
         self._blocked_attempt_handler = blocked_attempt_handler
         self._allowlist_provider = allowlist_provider
+        self._message_store = (
+            message_store
+            if message_store is not None
+            else QQMessageContextStore(settings.assistant_db_path)
+        )
         self._seen_message_ids: OrderedDict[str, float] = OrderedDict()
         self._active_reply: ContextVar[tuple[str, str | None] | None] = ContextVar(
             "qq_active_reply", default=None
@@ -243,6 +271,23 @@ class QQChannel(Channel):
 
     def status(self) -> QQGatewayStatus:
         return self._gateway.status()
+
+    def record_outbound_message(
+        self,
+        session_key: str,
+        message_id: str | None,
+        text: str,
+        *,
+        article_id: str | None = None,
+    ) -> None:
+        if message_id:
+            self._message_store.record(
+                message_id,
+                session_key,
+                "assistant",
+                text,
+                article_id=article_id,
+            )
 
     async def generate_share_url(self, callback_data: str | None = None) -> QQShareLink:
         return await self._sender.generate_url_link(callback_data=callback_data)
@@ -514,17 +559,48 @@ class QQChannel(Channel):
         if message_id and self._is_duplicate(message_id):
             return
         attachments = await self._localize_attachments(_attachments(payload.get("attachments")))
+        session_key = make_session_key(self.name, chat_id, scope)
+        reply_to_message_id, ref_content = _extract_message_reference(payload)
+        metadata: dict[str, Any] = {}
+        if reply_to_message_id:
+            quoted = self._message_store.get(reply_to_message_id, session_key=session_key)
+            if quoted is not None:
+                metadata["quoted_message"] = {
+                    "message_id": quoted.message_id,
+                    "role": quoted.role,
+                    "text": quoted.text,
+                    "article_id": quoted.article_id,
+                }
+                if quoted.article_id:
+                    metadata["quoted_article_id"] = quoted.article_id
+            elif ref_content:
+                metadata["quoted_message"] = {
+                    "message_id": reply_to_message_id,
+                    "role": "unknown",
+                    "text": ref_content,
+                    "article_id": None,
+                }
+            else:
+                metadata["quoted_message_missing"] = True
+
+        if message_id:
+            summary = _inbound_cache_summary(text, attachments)
+            if summary:
+                self._message_store.record(message_id, session_key, "user", summary)
+
         inbound = InboundMessage(
             channel=self.name,
-            session_key=make_session_key(self.name, chat_id, scope),
+            session_key=session_key,
             sender_id=sender_id,
             chat_id=chat_id,
             chat_type=chat_type,
             text=text,
             message_id=message_id or None,
+            reply_to_message_id=reply_to_message_id,
             attachments=attachments,
             urls=extract_urls(text),
             raw=payload,
+            metadata=metadata,
         )
         token = self._active_reply.set((inbound.session_key, inbound.message_id))
         try:
@@ -551,14 +627,20 @@ class QQChannel(Channel):
             msg_id = active[1]
         send = self._sender.send_c2c_message if scope == "c2c" else self._sender.send_group_message
         use_markdown = self._settings.qq_enable_markdown
+        article_id = str(msg.metadata.get("article_id") or "").strip() or None
         sent_id = None
         for chunk in self._chunks(msg.text):
             chunk_id = await send(openid, chunk, msg_id=msg_id, markdown=use_markdown)
             if chunk_id is not None:
                 sent_id = chunk_id
+                self.record_outbound_message(
+                    msg.session_key, chunk_id, chunk, article_id=article_id
+                )
         return sent_id
 
-    async def send_proactive(self, session_key: str, text: str) -> bool:
+    async def send_proactive(
+        self, session_key: str, text: str, *, article_id: str | None = None
+    ) -> bool:
         try:
             scope, openid = _destination(session_key)
         except (TypeError, ValueError):
@@ -579,11 +661,27 @@ class QQChannel(Channel):
             self._sender.send_proactive_c2c if scope == "c2c" else self._sender.send_proactive_group
         )
         use_markdown = self._settings.qq_enable_markdown
-        for chunk in chunks:
-            try:
-                if not await send(openid, chunk, markdown=use_markdown):
+        clean_article_id = (article_id or "").strip() or None
+        use_capture = isinstance(self._sender, QQMessageSender) and (
+            getattr(type(self._sender), "capture_proactive_ids", None)
+            is QQMessageSender.capture_proactive_ids
+        )
+        cm: AbstractContextManager[list[str | None]] = (
+            self._sender.capture_proactive_ids() if use_capture else nullcontext([])
+        )
+        with cm as captured_ids:
+            for chunk in chunks:
+                seen_len = len(captured_ids) if isinstance(captured_ids, list) else 0
+                try:
+                    if not await send(openid, chunk, markdown=use_markdown):
+                        return False
+                except Exception:
+                    logger.warning("QQ proactive delivery failed")
                     return False
-            except Exception:
-                logger.warning("QQ proactive delivery failed")
-                return False
+                if isinstance(captured_ids, list) and len(captured_ids) > seen_len:
+                    chunk_id = captured_ids[-1]
+                    if chunk_id is not None:
+                        self.record_outbound_message(
+                            session_key, chunk_id, chunk, article_id=clean_article_id
+                        )
         return True

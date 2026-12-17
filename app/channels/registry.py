@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
 from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import Any, cast
 
 from .base import Channel, normalize_session_key, parse_session_key, sanitize_outbound_urls
 
@@ -58,13 +60,25 @@ class ChannelRegistry:
             except Exception:
                 logger.exception("Could not stop channel %s", channel.name)
 
-    async def _try_proactive(self, name: str, session_key: str, text: str) -> bool:
+    async def _try_proactive(
+        self, name: str, session_key: str, text: str, *, article_id: str | None = None
+    ) -> bool:
         channel = self.get(name)
         if channel is None or not channel.capabilities.supports_proactive_push:
             return False
         if not channel.capabilities.allows_plain_urls:
             text = sanitize_outbound_urls(text)
         try:
+            if article_id is not None:
+                params = inspect.signature(channel.send_proactive).parameters
+                if "article_id" in params or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+                ):
+                    return bool(
+                        await cast(Any, channel).send_proactive(
+                            session_key, text, article_id=article_id
+                        )
+                    )
             return await channel.send_proactive(session_key, text)
         except Exception:
             logger.exception("Proactive delivery failed on channel %s", name)
@@ -76,10 +90,11 @@ class ChannelRegistry:
         text: str,
         *,
         fallback_session_key: str | None = None,
+        article_id: str | None = None,
     ) -> tuple[bool, str]:
         primary_key = normalize_session_key(session_key)
         primary_name, primary_scope, primary_target = parse_session_key(primary_key)
-        if await self._try_proactive(primary_name, primary_key, text):
+        if await self._try_proactive(primary_name, primary_key, text, article_id=article_id):
             return True, primary_key
 
         if fallback_session_key is not None:

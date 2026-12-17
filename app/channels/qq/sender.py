@@ -5,7 +5,9 @@ from __future__ import annotations
 import logging
 import time
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import quote, urlsplit
@@ -63,6 +65,18 @@ class QQMessageSender:
         self._seq_max_entries = seq_max_entries
         self._clock = clock
         self._sequences: OrderedDict[str, tuple[int, float]] = OrderedDict()
+        self._proactive_id_sink: ContextVar[list[str | None] | None] = ContextVar(
+            "qq_proactive_id_sink", default=None
+        )
+
+    @contextmanager
+    def capture_proactive_ids(self) -> Iterator[list[str | None]]:
+        sink: list[str | None] = []
+        token = self._proactive_id_sink.set(sink)
+        try:
+            yield sink
+        finally:
+            self._proactive_id_sink.reset(token)
 
     def _reserve_seq(self, msg_id: str, explicit_seq: int | None) -> int:
         now = self._clock()
@@ -257,8 +271,9 @@ class QQMessageSender:
             if markdown
             else {"content": text, "msg_type": 0}
         )
+        result: dict[str, object] | None = None
         try:
-            await self._post(scope, openid, payload)
+            result = await self._post(scope, openid, payload)
         except QQSendError as error:
             if markdown and "authentication failed" not in str(error):
                 logger.warning(
@@ -266,17 +281,21 @@ class QQMessageSender:
                     error,
                 )
                 try:
-                    await self._post(
+                    result = await self._post(
                         scope,
                         openid,
                         {"content": markdown_to_plain_text(text), "msg_type": 0},
                     )
-                    return True
                 except QQSendError as fallback_error:
                     logger.warning("QQ proactive delivery failed: %s", fallback_error)
                     return False
-            logger.warning("QQ proactive delivery failed: %s", error)
-            return False
+            else:
+                logger.warning("QQ proactive delivery failed: %s", error)
+                return False
+        sink = self._proactive_id_sink.get()
+        if sink is not None:
+            message_id = result.get("id") if result is not None else None
+            sink.append(str(message_id) if message_id is not None else None)
         return True
 
     async def send_proactive_c2c(self, openid: str, text: str, *, markdown: bool = False) -> bool:
