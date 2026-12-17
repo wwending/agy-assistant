@@ -1142,3 +1142,195 @@ async def test_enricher_failure_leaves_article_safely_unenriched(
     assert updated.markdown_content == "完整原文应当安全保留。"
     assert Path(updated.markdown_path).is_file()
     assert [a.id for a in storage.list_unenriched()] == [art.id]
+
+
+async def test_sparse_text_image_only_article_stages_images_into_work_media(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app import enrichment_guard
+
+    data_dir = tmp_path / "data"
+    storage = ArticleStorage(data_dir)
+    storage.init_db()
+    article_id = "8bce802fe46b7d49"
+    markdown = "\n\n".join(f"![](/media/{article_id}/img_00{i}.jpg)" for i in range(1, 4))
+    art, _ = storage.upsert_captured_article(
+        canonical_url="https://mp.weixin.qq.com/s/ImageOnly01",
+        original_url="https://mp.weixin.qq.com/s/ImageOnly01",
+        title="这些才是邪修学英语的方法！",
+        official_account="戏谑江湖",
+        markdown_content=markdown,
+        article_id=article_id,
+        image_count=3,
+    )
+    images_dir = Path(art.markdown_path).parent / "images"
+    images_dir.mkdir(parents=True, exist_ok=True)
+    for i in range(1, 4):
+        (images_dir / f"img_00{i}.jpg").write_bytes(f"jpeg-bytes-{i}".encode())
+
+    fake_agy = tmp_path / "fake_agy_multimodal.py"
+    fake_agy.write_text(
+        """
+import json, re, sys
+from pathlib import Path
+
+sys.stdin.reconfigure(encoding="utf-8")
+sys.stdout.reconfigure(encoding="utf-8")
+prompt = sys.stdin.read()
+
+session_dir = Path.cwd()
+work_media = session_dir / "work" / "media"
+staged_files = sorted(p.name for p in work_media.iterdir()) if work_media.is_dir() else []
+assert staged_files == ["img_001.jpg", "img_002.jpg", "img_003.jpg"], staged_files
+for name in staged_files:
+    assert str((work_media / name).resolve()) in prompt
+assert "已隔离的本地文章图片" in prompt
+assert "先使用 `read_file` 读取下方" in prompt
+
+payload = {
+    "summary": "通过图片提取的英语学习方法总结。",
+    "key_takeaways": ["要点一", "要点二"],
+    "tags": ["英语学习", "学习方法"],
+    "reuse_contexts": ["备考复习英语方法时查阅"],
+    "topic": "语言学习",
+}
+print(json.dumps({"status": "SUCCESS", "structured_output": payload}, ensure_ascii=False))
+""",
+        encoding="utf-8",
+    )
+
+    settings = Settings(data_dir=data_dir, agy_bin=sys.executable, agy_user="")
+    enricher = AgyEnricher(settings)
+    _use_fake_agy(enricher, fake_agy, monkeypatch)
+
+    # Verify guard allows staged paths inside work/media while denying original data_dir images
+    session_root = tmp_path / "guard_session"
+    (session_root / "work" / "media").mkdir(parents=True)
+    assert enrichment_guard.evaluate(
+        {
+            "hookEventName": "PreToolUse",
+            "toolCall": {
+                "name": "read_file",
+                "args": {"AbsolutePath": str(session_root / "work" / "media" / "img_001.jpg")},
+            },
+        },
+        session_root,
+    ) == ("allow", "")
+    assert (
+        enrichment_guard.evaluate(
+            {
+                "hookEventName": "PreToolUse",
+                "toolCall": {
+                    "name": "read_file",
+                    "args": {"AbsolutePath": str(images_dir / "img_001.jpg")},
+                },
+            },
+            session_root,
+        )[0]
+        == "deny"
+    )
+
+    result = await enricher.enrich(art, existing_tags=["英语学习"])
+    assert result.summary == "通过图片提取的英语学习方法总结。"
+    assert result.key_takeaways == ["要点一", "要点二"]
+    assert result.topic == "语言学习"
+
+
+async def test_text_rich_article_with_images_keeps_no_tool_prompt(tmp_path: Path) -> None:
+    data_dir = tmp_path / "data"
+    storage = ArticleStorage(data_dir)
+    storage.init_db()
+    article_id = "art_text_rich"
+    long_body = "这是非常充实的架构与工程实践分析正文段落。" * 20
+    markdown = f"{long_body}\n\n![](/media/{article_id}/img_001.jpg)"
+    art, _ = storage.upsert_captured_article(
+        canonical_url="https://mp.weixin.qq.com/s/TextRich01",
+        original_url="https://mp.weixin.qq.com/s/TextRich01",
+        title="长文配图测试",
+        official_account="工程笔记",
+        markdown_content=markdown,
+        article_id=article_id,
+        image_count=1,
+    )
+    images_dir = Path(art.markdown_path).parent / "images"
+    images_dir.mkdir(parents=True, exist_ok=True)
+    (images_dir / "img_001.jpg").write_bytes(b"img")
+
+    captured_prompts: list[str] = []
+
+    async def runner(prompt: str) -> dict:
+        captured_prompts.append(prompt)
+        return _VALID_PAYLOAD
+
+    enricher = AgyEnricher(Settings(data_dir=data_dir), runner=runner)
+    await enricher.enrich(art)
+    assert "严禁读取本地文件或访问 `/media/...` 图片链接" in captured_prompts[0]
+    assert "已隔离的本地文章图片" not in captured_prompts[0]
+
+
+def test_collect_local_article_images_filters_unsafe_and_enforces_caps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data_dir = tmp_path / "data"
+    article_id = "art_caps_01"
+    other_id = "other_article"
+    images_dir = data_dir / "articles" / article_id / "images"
+    other_dir = data_dir / "articles" / other_id / "images"
+    images_dir.mkdir(parents=True)
+    other_dir.mkdir(parents=True)
+
+    (other_dir / "secret.jpg").write_bytes(b"secret")
+    outside_file = tmp_path / "outside.jpg"
+    outside_file.write_bytes(b"outside")
+    symlink_candidate = images_dir / "escape.jpg"
+    try:
+        os.symlink(outside_file, symlink_candidate)
+        symlink_supported = True
+    except OSError:
+        symlink_supported = False
+
+    monkeypatch.setattr(enricher_module, "_MAX_ENRICHMENT_IMAGES", 2)
+    monkeypatch.setattr(enricher_module, "_MAX_ENRICHMENT_IMAGE_BYTES", 10)
+    monkeypatch.setattr(enricher_module, "_MAX_ENRICHMENT_TOTAL_IMAGE_BYTES", 15)
+
+    (images_dir / "img_001.jpg").write_bytes(b"12345678")  # 8 bytes -> selected
+    (images_dir / "img_002.jpg").write_bytes(
+        b"12345678901"
+    )  # 11 bytes (> per-image cap) -> skipped
+    (images_dir / "img_003.jpg").write_bytes(b"1234567")  # 7 bytes (8+7=15) -> selected
+    (images_dir / "img_004.jpg").write_bytes(b"1234")  # would exceed count cap (2)
+
+    lines = [
+        f"![foreign](/media/{other_id}/secret.jpg)",
+        f"![missing](/media/{article_id}/missing.jpg)",
+        f"![dup1](/media/{article_id}/img_001.jpg)",
+        f"![dup2](/media/{article_id}/img_001.jpg)",
+        f"![big](/media/{article_id}/img_002.jpg)",
+        f"![ok2](/media/{article_id}/img_003.jpg)",
+        f"![ok3](/media/{article_id}/img_004.jpg)",
+    ]
+    if symlink_supported:
+        lines.append(f"![sym](/media/{article_id}/escape.jpg)")
+
+    article = ArticleDetail(
+        id=article_id,
+        canonical_url="https://mp.weixin.qq.com/s/Caps01",
+        original_url="https://mp.weixin.qq.com/s/Caps01",
+        title="上限与路径过滤测试",
+        official_account="测试号",
+        publish_time=None,
+        source_type="wechat",
+        first_captured_at="2026-12-16T00:00:00+00:00",
+        last_captured_at="2026-12-16T00:00:00+00:00",
+        markdown_content="\n".join(lines),
+        markdown_path=str(data_dir / "articles" / article_id / "article.md"),
+    )
+
+    selected, total = enricher_module._collect_local_article_images(article, data_dir)
+    assert total == 4
+    assert [p.name for p in selected] == ["img_001.jpg", "img_003.jpg"]
+
+    prompt = AgyEnricher(Settings(data_dir=data_dir)).build_prompt(
+        article, [], staged_image_paths=selected, total_image_count=total
+    )
+    assert "原文共 4 张本地图片，已按上限提供前 2 张" in prompt
