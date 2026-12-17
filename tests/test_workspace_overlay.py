@@ -420,6 +420,124 @@ def test_cli_subprocess_and_main_error_handling(
     )
 
 
+def test_render_settings_syncs_enable_terminal_sandbox_while_preserving_guardrails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    out_false = tmp_path / "false.json"
+    res_false = render_settings(
+        template_path=TEMPLATE_SETTINGS,
+        output_path=out_false,
+        workspace_dir="/home/assistant/agy",
+        assistant_home="/home/assistant",
+        enable_terminal_sandbox=False,
+    )
+    assert res_false["enableTerminalSandbox"] is False
+    assert res_false["allowNonWorkspaceAccess"] is False
+    assert res_false["toolPermission"] == "proceed-in-sandbox"
+    assert "command(sudo)" in res_false["permissions"]["deny"]
+    assert "read_file(/app/private_overlay/)" in res_false["permissions"]["deny"]
+
+    out_true = tmp_path / "true.json"
+    res_true = render_settings(
+        template_path=TEMPLATE_SETTINGS,
+        output_path=out_true,
+        workspace_dir="/home/assistant/agy",
+        assistant_home="/home/assistant",
+        enable_terminal_sandbox=True,
+    )
+    assert res_true["enableTerminalSandbox"] is True
+
+    # CLI flag overrides env var; unset flag falls back to AGY_ENABLE_SANDBOX
+    monkeypatch.setenv("AGY_ENABLE_SANDBOX", "false")
+    env_out = tmp_path / "env_false.json"
+    assert (
+        main(
+            [
+                "settings",
+                "--template",
+                str(TEMPLATE_SETTINGS),
+                "--output",
+                str(env_out),
+                "--workspace-dir",
+                "/home/assistant/agy",
+                "--assistant-home",
+                "/home/assistant",
+            ]
+        )
+        == 0
+    )
+    assert _read_json(env_out)["enableTerminalSandbox"] is False
+
+    cli_out = tmp_path / "cli_true.json"
+    assert (
+        main(
+            [
+                "settings",
+                "--template",
+                str(TEMPLATE_SETTINGS),
+                "--output",
+                str(cli_out),
+                "--workspace-dir",
+                "/home/assistant/agy",
+                "--assistant-home",
+                "/home/assistant",
+                "--enable-terminal-sandbox",
+                "true",
+            ]
+        )
+        == 0
+    )
+    assert _read_json(cli_out)["enableTerminalSandbox"] is True
+
+    # Blank value preserves template default (True)
+    monkeypatch.setenv("AGY_ENABLE_SANDBOX", "   ")
+    blank_out = tmp_path / "blank.json"
+    assert (
+        main(
+            [
+                "settings",
+                "--template",
+                str(TEMPLATE_SETTINGS),
+                "--output",
+                str(blank_out),
+                "--workspace-dir",
+                "/home/assistant/agy",
+                "--assistant-home",
+                "/home/assistant",
+            ]
+        )
+        == 0
+    )
+    assert _read_json(blank_out)["enableTerminalSandbox"] is True
+
+    # Invalid boolean fails cleanly with non-zero exit code and ERROR: on stderr
+    proc_invalid = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "app.workspace_overlay",
+            "settings",
+            "--template",
+            str(TEMPLATE_SETTINGS),
+            "--output",
+            str(tmp_path / "invalid.json"),
+            "--workspace-dir",
+            "/home/assistant/agy",
+            "--assistant-home",
+            "/home/assistant",
+            "--enable-terminal-sandbox",
+            "maybe",
+        ],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert proc_invalid.returncode == 1
+    assert proc_invalid.stderr.startswith("ERROR:")
+
+
 @pytest.mark.skipif(
     os.name != "posix" or shutil.which("bash") is None,
     reason="POSIX bash required to run deploy/docker-entrypoint.sh",
@@ -451,6 +569,7 @@ def test_docker_entrypoint_end_to_end_overlay_idempotent(tmp_path: Path) -> None
             "AGY_WORKSPACE": str(ws_dir),
             "AGY_USER": "",
             "AI_BACKEND": "agy",
+            "AGY_ENABLE_SANDBOX": "false",
             "MCP_BEARER_TOKEN": "e2e-token",
         }
     )
@@ -494,5 +613,6 @@ def test_docker_entrypoint_end_to_end_overlay_idempotent(tmp_path: Path) -> None
     assert ws_servers == global_servers
 
     settings_data = _read_json(settings_out)
+    assert settings_data["enableTerminalSandbox"] is False
     assert settings_data["permissions"]["allow"].count("mcp(amap-maps/*)") == 1
     assert "read_file(/app/private_overlay/)" in settings_data["permissions"]["deny"]

@@ -189,6 +189,8 @@ def test_docker_entrypoint_lf_endings_and_idempotency_guards() -> None:
     assert "MCP_BEARER_TOKEN" in text
     assert "settings.json" in text
     assert "app.workspace_overlay" in text
+    assert "--enable-terminal-sandbox" in text
+    assert "AGY_ENABLE_SANDBOX" in text
     assert "/home/assistant/agy" in text
     assert "/home/assistant/.gemini" in text
     assert 'git -C "$workspace_dir" init -q' in text
